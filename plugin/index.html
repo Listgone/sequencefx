@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SequenceFX</title>
+    <link rel="stylesheet" href="panel.css">
+  </head>
+  <body data-theme="dark">
+    <header class="header">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="5" width="14" height="14" rx="3"></rect>
+          <rect x="8" y="2" width="13" height="13" rx="3"></rect>
+          <path d="M11 6.5v6l5-3z"></path>
+        </svg>
+        <div>
+          <strong>SequenceFX</strong>
+          <span>序列帧特效</span>
+        </div>
+      </div>
+      <button id="refreshButton" class="icon-button" type="button" title="刷新素材" aria-label="刷新素材">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M20 7v5h-5"></path>
+          <path d="M19 12a7 7 0 1 0-2 5"></path>
+        </svg>
+      </button>
+    </header>
+
+    <section class="search-wrap">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="11" cy="11" r="6.5"></circle>
+        <path d="m16 16 4.5 4.5"></path>
+      </svg>
+      <input id="searchInput" type="search" placeholder="搜索特效、角色或表情" autocomplete="off" spellcheck="false">
+    </section>
+
+    <nav id="assetFilters" class="asset-filters" aria-label="素材筛选">
+      <div class="filter-tabs" role="group" aria-label="素材类型">
+        <button class="filter-tab active" type="button" data-filter="all" aria-pressed="true">全部</button>
+        <button class="filter-tab" type="button" data-filter="effect" aria-pressed="false">特效</button>
+        <button class="filter-tab" type="button" data-filter="character" aria-pressed="false">角色</button>
+      </div>
+      <select id="roleFilter" class="role-filter" aria-label="按角色筛选" disabled>
+        <option value="">全部角色</option>
+      </select>
+    </nav>
+
+    <div id="connectionBanner" class="banner" role="status">
+      <span class="status-dot"></span>
+      <span id="connectionText">正在连接 SequenceFX…</span>
+    </div>
+
+    <main id="content" class="content" aria-live="polite">
+      <div class="empty-state">
+        <div class="empty-mark">
+          <svg viewBox="0 0 48 48" aria-hidden="true">
+            <rect x="9" y="14" width="25" height="25" rx="5"></rect>
+            <rect x="15" y="8" width="24" height="24" rx="5"></rect>
+            <path d="M23 15v10l9-5z"></path>
+          </svg>
+        </div>
+        <strong>等待桌面程序</strong>
+        <p>打开 SequenceFX 主程序后，这里会显示带预览图的图形元件。</p>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div id="resultCount">0 个特效</div>
+      <div class="hint">先单击加载 · 再拖入当前图层帧</div>
+    </footer>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="panel.js"></script>
+  </body>
+</html>
+

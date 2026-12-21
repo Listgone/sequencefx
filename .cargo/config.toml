@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# The portable executable must not require a separately installed VC++ redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]
+
