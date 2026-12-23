@@ -24,8 +24,9 @@ use crate::theme::{
     apply_theme, install_fonts, paint_ambient_background,
 };
 use crate::ui::{
-    GlassKind, glass_frame, paint_glass_card, paint_glass_glint, paint_glass_panel,
-    paint_preview_well,
+    CharacterTone, GlassKind, character_tone, glass_frame, paint_character_surface,
+    paint_glass_card, paint_glass_glint, paint_glass_panel, paint_preview_well, paint_quad_fill,
+    paint_quad_outline, paint_quad_texture, paint_soft_glow,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,6 +201,9 @@ pub struct SequenceFxApp {
     category_filter: Option<AssetCategory>,
     character_section: CharacterSection,
     character_filter: Option<String>,
+    selected_character: Option<String>,
+    expanded_character: Option<String>,
+    reveal_character_actions: bool,
     background_filter: Option<String>,
     season_filter: Option<String>,
     search: String,
@@ -263,6 +267,9 @@ impl SequenceFxApp {
             category_filter: Some(AssetCategory::Effect),
             character_section: CharacterSection::Products,
             character_filter: None,
+            selected_character: None,
+            expanded_character: None,
+            reveal_character_actions: false,
             background_filter: None,
             season_filter: None,
             search: String::new(),
@@ -351,6 +358,9 @@ impl SequenceFxApp {
         self.view = MainView::Library;
         self.category_filter = Some(AssetCategory::Effect);
         self.character_filter = None;
+        self.selected_character = None;
+        self.expanded_character = None;
+        self.reveal_character_actions = false;
         self.background_filter = None;
         self.season_filter = None;
         self.favorites_only = false;
@@ -1578,51 +1588,13 @@ impl SequenceFxApp {
                     ui.add_space(SPACE_M);
                 }
                 if character_page == CharacterSection::Products && !variants.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("成品角色卡片")
-                                .font(FontId::new(18.0, FontKind::Strong.family())),
-                        );
-                        ui.label(
-                            RichText::new("右键卡片可移到回收站")
-                                .color(palette.faint)
-                                .size(12.0),
-                        );
-                    });
-                    ui.add_space(SPACE_S);
-                    let available = ui.available_width();
-                    let gap = 12.0;
-                    let (columns, card_width) = responsive_grid(available, 220.0, gap);
-                    for row in variants.chunks(columns) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for variant in row {
-                                let (thumbnail, _) = self.ready_variant_thumbnail(variant);
-                                let response = variant_card(
-                                    ui,
-                                    variant,
-                                    thumbnail.as_ref(),
-                                    palette,
-                                    card_width,
-                                );
-                                if response.clicked() {
-                                    ctx.copy_text(variant.symbol_name.clone());
-                                }
-                                response.context_menu(|ui| {
-                                    ui.label(
-                                        RichText::new(&variant.name).color(palette.muted),
-                                    );
-                                    ui.separator();
-                                    if ui.button("移到回收站").clicked() {
-                                        trash_variant = Some(variant.id);
-                                        ui.close_menu();
-                                    }
-                                });
-                            }
-                        });
-                        ui.add_space(gap);
-                    }
-                    ui.add_space(SPACE_M);
+                    self.render_character_gallery(
+                        ui,
+                        ctx,
+                        &variants,
+                        palette,
+                        &mut trash_variant,
+                    );
                 }
                 }
                 if expression_mode && !expression_packs.is_empty() {
@@ -1912,6 +1884,524 @@ impl SequenceFxApp {
                 }
             }
         }
+    }
+
+    fn render_character_gallery(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &Context,
+        variants: &[CharacterVariant],
+        palette: Palette,
+        trash_variant: &mut Option<i64>,
+    ) {
+        let groups = group_variants_by_character(variants);
+        if groups.is_empty() {
+            return;
+        }
+        if self
+            .selected_character
+            .as_ref()
+            .is_none_or(|name| !groups.iter().any(|group| &group.name == name))
+        {
+            self.selected_character = Some(groups[0].name.clone());
+        }
+        if self
+            .expanded_character
+            .as_ref()
+            .is_some_and(|name| !groups.iter().any(|group| &group.name == name))
+        {
+            self.expanded_character = None;
+        }
+        let selected_name = self
+            .selected_character
+            .clone()
+            .unwrap_or_else(|| groups[0].name.clone());
+        let selected_index = groups
+            .iter()
+            .position(|group| group.name == selected_name)
+            .unwrap_or(0);
+        let previews = groups
+            .iter()
+            .map(|group| {
+                let representative = group
+                    .variants
+                    .iter()
+                    .find(|variant| variant.preview_status == "ready")
+                    .unwrap_or(&group.variants[0]);
+                self.ready_variant_thumbnail(representative).0
+            })
+            .collect::<Vec<_>>();
+        if previews.iter().take(5).any(Option::is_none) {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("角色陈列廊")
+                    .font(FontId::new(18.0, FontKind::Strong.family()))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new("点选角色卡片查看动作 · 展开后拖动或滚动浏览")
+                    .color(palette.muted)
+                    .size(12.0),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} 个角色 · {} 个成品动作",
+                        groups.len(),
+                        variants.len()
+                    ))
+                    .color(palette.faint)
+                    .size(12.0),
+                );
+            });
+        });
+        ui.add_space(SPACE_XS);
+
+        let width = ui.available_width();
+        let stage_height = if width < 760.0 { 342.0 } else { 370.0 };
+        let (stage_rect, _) =
+            ui.allocate_exact_size(Vec2::new(width, stage_height), Sense::hover());
+        let painter = ui.painter_at(stage_rect);
+        let selected_tone = character_tone(&selected_name, palette);
+        let glow_center = egui::pos2(
+            stage_rect.center().x,
+            stage_rect.top() + stage_height * 0.54,
+        );
+        paint_soft_glow(
+            &painter,
+            glow_center,
+            stage_height * 0.86,
+            selected_tone.glow,
+        );
+        let floor_y = stage_rect.bottom() - 19.0;
+        let floor_left = stage_rect.left() + width * 0.12;
+        let floor_right = stage_rect.right() - width * 0.12;
+        let arc = (0..=32)
+            .map(|index| {
+                let t = index as f32 / 32.0;
+                egui::pos2(
+                    floor_left + (floor_right - floor_left) * t,
+                    floor_y - (std::f32::consts::PI * t).sin() * 13.0,
+                )
+            })
+            .collect::<Vec<_>>();
+        painter.add(egui::Shape::line(
+            arc.clone(),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(
+                    selected_tone.base.r(),
+                    selected_tone.base.g(),
+                    selected_tone.base.b(),
+                    46,
+                ),
+            ),
+        ));
+        let reflection = arc
+            .into_iter()
+            .map(|point| point + Vec2::new(0.0, 7.0))
+            .collect::<Vec<_>>();
+        painter.add(egui::Shape::line(
+            reflection,
+            Stroke::new(1.0_f32, palette.glass_reflection.gamma_multiply(0.55)),
+        ));
+
+        let target_position = selected_index as f32;
+        let visual_position = ctx.animate_value_with_time(
+            ui.id().with("character-gallery-position"),
+            target_position,
+            0.42,
+        );
+        if (visual_position - target_position).abs() > 0.002 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        let base_width = (width * 0.22).clamp(220.0, 270.0);
+        let base_height = (base_width * 1.26).clamp(276.0, 338.0);
+        let spacing_factor = if groups.len() == 2 {
+            0.88
+        } else if groups.len() == 3 {
+            0.80
+        } else {
+            0.69
+        };
+        let spacing = base_width * spacing_factor;
+        let stage_center = egui::pos2(
+            stage_rect.center().x,
+            stage_rect.top() + stage_height * 0.49,
+        );
+
+        let mut visible = groups
+            .iter()
+            .enumerate()
+            .map(|(index, _)| (index, index as f32 - visual_position))
+            .filter(|(_, offset)| offset.abs() < 2.38)
+            .collect::<Vec<_>>();
+        visible.sort_by(|left, right| {
+            right
+                .1
+                .abs()
+                .partial_cmp(&left.1.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for (index, offset) in visible {
+            let distance = offset.abs();
+            let scale = 1.0 / (1.0 + distance * 0.24);
+            let card_width = base_width * scale;
+            let card_height = base_height * scale;
+            let card_center = egui::pos2(
+                stage_center.x + offset * spacing,
+                stage_center.y + distance * 5.0,
+            );
+            let rect =
+                egui::Rect::from_center_size(card_center, Vec2::new(card_width, card_height));
+            let response = ui
+                .interact(
+                    rect,
+                    ui.id().with(("character-stage-card", index)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let hovered = response.hovered();
+            let is_center = distance < 0.24;
+            let group = &groups[index];
+            let tone = character_tone(&group.name, palette);
+            let opacity = (1.0 - distance * 0.16).clamp(0.58, 1.0);
+
+            if is_center {
+                paint_character_surface(&painter, rect, 24.0, palette, tone, hovered, true);
+                let preview = egui::Rect::from_min_size(
+                    rect.min + Vec2::new(card_width * 0.055, card_height * 0.075),
+                    Vec2::new(card_width * 0.89, card_height * 0.635),
+                );
+                painter.rect_filled(preview, 18.0, tone.preview);
+                painter.rect_stroke(
+                    preview.shrink(0.5),
+                    17.5,
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            tone.base.r(),
+                            tone.base.g(),
+                            tone.base.b(),
+                            62,
+                        ),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                paint_gallery_image(
+                    &painter,
+                    preview,
+                    previews[index].as_ref(),
+                    &group.name,
+                    tone.base,
+                    false,
+                    0.0,
+                    1.0,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 18.0, preview.bottom() + 12.0),
+                    Align2::LEFT_TOP,
+                    truncate_text(&group.name, (card_width - 36.0) / 18.0),
+                    FontId::new(18.0, FontKind::Strong.family()),
+                    palette.text,
+                );
+                let action_summary = group_action_summary(&group.variants);
+                painter.text(
+                    egui::pos2(rect.left() + 18.0, preview.bottom() + 42.0),
+                    Align2::LEFT_TOP,
+                    action_summary,
+                    FontId::proportional(12.0),
+                    palette.muted,
+                );
+                let expanded = self.expanded_character.as_deref() == Some(group.name.as_str());
+                painter.text(
+                    egui::pos2(rect.left() + 18.0, rect.bottom() - 20.0),
+                    Align2::LEFT_BOTTOM,
+                    if expanded {
+                        "已展开 · 点击卡片收起"
+                    } else {
+                        "点击展开动作"
+                    },
+                    FontId::proportional(11.0),
+                    tone.base,
+                );
+            } else {
+                let sign = offset.signum();
+                let tilt = card_height * 0.065 * distance.min(1.55);
+                let body = perspective_points(rect, tilt, sign);
+                let shadow = body.map(|point| point + Vec2::new(0.0, 7.0));
+                paint_quad_fill(&painter, shadow, palette.shadow.gamma_multiply(0.62));
+                paint_quad_fill(
+                    &painter,
+                    body,
+                    if hovered {
+                        tone.surface_hover
+                    } else {
+                        tone.surface
+                    },
+                );
+                paint_quad_outline(
+                    &painter,
+                    body,
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            tone.base.r(),
+                            tone.base.g(),
+                            tone.base.b(),
+                            if hovered { 164 } else { 98 },
+                        ),
+                    ),
+                );
+                painter.line_segment(
+                    [body[0], body[1]],
+                    Stroke::new(
+                        1.0_f32,
+                        with_opacity(palette.glass_highlight, opacity * 0.7),
+                    ),
+                );
+                let preview = egui::Rect::from_min_size(
+                    rect.min + Vec2::new(card_width * 0.07, card_height * 0.08),
+                    Vec2::new(card_width * 0.86, card_height * 0.625),
+                );
+                let preview_points = perspective_points(preview, tilt * 0.74, sign);
+                paint_quad_fill(
+                    &painter,
+                    preview_points,
+                    with_opacity(tone.preview, opacity),
+                );
+                paint_quad_outline(
+                    &painter,
+                    preview_points,
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            tone.base.r(),
+                            tone.base.g(),
+                            tone.base.b(),
+                            (58.0 * opacity) as u8,
+                        ),
+                    ),
+                );
+                paint_gallery_image(
+                    &painter,
+                    preview,
+                    previews[index].as_ref(),
+                    &group.name,
+                    tone.base,
+                    true,
+                    tilt * 0.76,
+                    sign * opacity,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 12.0, preview.bottom() + 10.0),
+                    Align2::LEFT_TOP,
+                    truncate_text(&group.name, (card_width - 24.0) / 14.0),
+                    FontId::new(14.0, FontKind::Strong.family()),
+                    with_opacity(palette.text, opacity),
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 12.0, preview.bottom() + 32.0),
+                    Align2::LEFT_TOP,
+                    format!("{} 个动作", group.variants.len()),
+                    FontId::proportional(11.0),
+                    with_opacity(palette.muted, opacity),
+                );
+            }
+
+            if response.clicked() {
+                if is_center && self.expanded_character.as_deref() == Some(group.name.as_str()) {
+                    self.expanded_character = None;
+                } else {
+                    self.selected_character = Some(group.name.clone());
+                    self.expanded_character = Some(group.name.clone());
+                    self.reveal_character_actions = true;
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        if groups.len() > 1 {
+            for (direction, enabled) in [
+                (-1_i32, selected_index > 0),
+                (1_i32, selected_index + 1 < groups.len()),
+            ] {
+                let center = egui::pos2(
+                    if direction < 0 {
+                        stage_rect.left() + 24.0
+                    } else {
+                        stage_rect.right() - 24.0
+                    },
+                    stage_rect.top() + stage_height * 0.49,
+                );
+                let button_rect = egui::Rect::from_center_size(center, Vec2::splat(38.0));
+                let response = ui
+                    .interact(
+                        button_rect,
+                        ui.id().with(("character-stage-arrow", direction)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(if enabled {
+                        egui::CursorIcon::PointingHand
+                    } else {
+                        egui::CursorIcon::Default
+                    });
+                let fill = if !enabled {
+                    palette.raised.gamma_multiply(0.45)
+                } else if response.hovered() {
+                    palette.hover
+                } else {
+                    palette.shell_glass
+                };
+                painter.circle_filled(center, 19.0, fill);
+                painter.circle_stroke(
+                    center,
+                    19.0,
+                    Stroke::new(
+                        1.0_f32,
+                        if enabled {
+                            palette.glass_border
+                        } else {
+                            palette.glass_border.gamma_multiply(0.4)
+                        },
+                    ),
+                );
+                let color = if enabled {
+                    palette.text
+                } else {
+                    palette.faint.gamma_multiply(0.55)
+                };
+                let reach = 5.0;
+                let tip_x = center.x + if direction < 0 { -reach } else { reach };
+                let joint_x = center.x + if direction < 0 { reach } else { -reach };
+                painter.line_segment(
+                    [
+                        egui::pos2(joint_x, center.y - 5.0),
+                        egui::pos2(tip_x, center.y),
+                    ],
+                    Stroke::new(1.6_f32, color),
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(tip_x, center.y),
+                        egui::pos2(joint_x, center.y + 5.0),
+                    ],
+                    Stroke::new(1.6_f32, color),
+                );
+                if enabled && response.clicked() {
+                    let next_index = (selected_index as i32 + direction)
+                        .clamp(0, groups.len() as i32 - 1)
+                        as usize;
+                    let next_name = groups[next_index].name.clone();
+                    self.selected_character = Some(next_name.clone());
+                    if self.expanded_character.is_some() {
+                        self.expanded_character = Some(next_name);
+                        self.reveal_character_actions = true;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        let Some(expanded_name) = self.expanded_character.clone() else {
+            ui.add_space(SPACE_S);
+            return;
+        };
+        let Some(group) = groups.iter().find(|group| group.name == expanded_name) else {
+            return;
+        };
+        let actions = group.variants.clone();
+        let tone = character_tone(&group.name, palette);
+        ui.add_space(SPACE_S);
+        let tray = glass_frame(palette, 22, Margin::same(16), GlassKind::Card).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&group.name)
+                        .font(FontId::new(17.0, FontKind::Strong.family()))
+                        .color(palette.text),
+                );
+                ui.label(
+                    RichText::new(format!("{} 个成品动作", actions.len()))
+                        .color(palette.muted)
+                        .size(12.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(ButtonStyle::secondary("收起", palette)).clicked() {
+                        self.expanded_character = None;
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("横向动作带：拖动卡片、使用滚轮，或直接查看静态 / 动态动作。")
+                        .color(palette.faint)
+                        .size(11.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("右键动作卡片可移到回收站")
+                            .color(palette.faint)
+                            .size(11.0),
+                    );
+                });
+            });
+            ui.add_space(SPACE_M);
+            let wheel_rect =
+                egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 228.0));
+            let strip_width =
+                actions.len() as f32 * 236.0 + actions.len().saturating_sub(1) as f32 * 12.0;
+            if strip_width > ui.available_width() && ui.rect_contains_pointer(wheel_rect) {
+                ui.ctx().input_mut(|input| {
+                    if input.smooth_scroll_delta.y.abs() > input.smooth_scroll_delta.x.abs() {
+                        input.smooth_scroll_delta.x += input.smooth_scroll_delta.y;
+                        input.smooth_scroll_delta.y = 0.0;
+                    }
+                });
+            }
+            ScrollArea::horizontal()
+                .id_salt(("character-action-strip", group.name.as_str()))
+                .drag_to_scroll(true)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for variant in &actions {
+                            let (thumbnail, _) = self.ready_variant_thumbnail(variant);
+                            let response = variant_card(
+                                ui,
+                                variant,
+                                thumbnail.as_ref(),
+                                palette,
+                                236.0,
+                                tone,
+                                &group.name,
+                            );
+                            if response.clicked() {
+                                ctx.copy_text(variant.symbol_name.clone());
+                            }
+                            response.context_menu(|ui| {
+                                ui.label(RichText::new(&variant.name).color(palette.muted));
+                                ui.separator();
+                                if ui.button("移到回收站").clicked() {
+                                    *trash_variant = Some(variant.id);
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                    });
+                });
+        });
+        if self.reveal_character_actions {
+            ui.scroll_to_rect(tray.response.rect, Some(Align::Max));
+            self.reveal_character_actions = false;
+        }
+        ui.add_space(SPACE_M);
     }
 
     fn render_background_library(
@@ -4607,20 +5097,151 @@ fn expression_item_card(
     ))
 }
 
+#[derive(Clone)]
+struct CharacterGroup {
+    name: String,
+    variants: Vec<CharacterVariant>,
+}
+
+fn group_variants_by_character(variants: &[CharacterVariant]) -> Vec<CharacterGroup> {
+    let mut grouped = std::collections::BTreeMap::<String, Vec<CharacterVariant>>::new();
+    for variant in variants {
+        let name = variant.character_name.trim();
+        let key = if name.is_empty() {
+            "未命名角色"
+        } else {
+            name
+        }
+        .to_string();
+        grouped.entry(key).or_default().push(variant.clone());
+    }
+    grouped
+        .into_iter()
+        .map(|(name, variants)| CharacterGroup { name, variants })
+        .collect()
+}
+
+fn group_action_summary(variants: &[CharacterVariant]) -> String {
+    let dynamic = variants
+        .iter()
+        .filter(|variant| variant.subtype == "dynamic_action")
+        .count();
+    if dynamic == 0 {
+        format!("{} 个成品动作", variants.len())
+    } else {
+        format!(
+            "{} 个动作 · 静 {} / 动 {}",
+            variants.len(),
+            variants.len().saturating_sub(dynamic),
+            dynamic
+        )
+    }
+}
+
+fn gallery_variant_title(variant: &CharacterVariant, character_name: &str) -> String {
+    let short = variant
+        .name
+        .strip_prefix(character_name)
+        .map(|value| value.trim_matches(|ch: char| matches!(ch, '_' | '·' | '-' | '—' | ' ')))
+        .unwrap_or(variant.name.as_str());
+    if short.is_empty() {
+        variant.name.clone()
+    } else {
+        short.to_string()
+    }
+}
+
+fn perspective_points(rect: egui::Rect, tilt: f32, sign: f32) -> [egui::Pos2; 4] {
+    if sign >= 0.0 {
+        [
+            egui::pos2(rect.left(), rect.top() - tilt),
+            egui::pos2(rect.right(), rect.top() + tilt),
+            egui::pos2(rect.right(), rect.bottom() - tilt),
+            egui::pos2(rect.left(), rect.bottom() + tilt),
+        ]
+    } else {
+        [
+            egui::pos2(rect.left(), rect.top() + tilt),
+            egui::pos2(rect.right(), rect.top() - tilt),
+            egui::pos2(rect.right(), rect.bottom() + tilt),
+            egui::pos2(rect.left(), rect.bottom() - tilt),
+        ]
+    }
+}
+
+fn paint_gallery_image(
+    painter: &egui::Painter,
+    bounds: egui::Rect,
+    texture: Option<&TextureHandle>,
+    character_name: &str,
+    fallback_color: Color32,
+    perspective: bool,
+    tilt: f32,
+    opacity: f32,
+) {
+    let signed_opacity = opacity;
+    let opacity = signed_opacity.abs().clamp(0.0, 1.0);
+    if let Some(texture) = texture {
+        let base = texture.size_vec2();
+        let scale = fit_scale(base, bounds.size() * 0.94);
+        let image_rect = egui::Rect::from_center_size(bounds.center(), base * scale);
+        if perspective {
+            let sign = if signed_opacity < 0.0 { -1.0 } else { 1.0 };
+            let points = perspective_points(image_rect, tilt, sign);
+            paint_quad_texture(painter, points, texture, opacity);
+        } else {
+            painter.image(
+                texture.id(),
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::from_white_alpha((255.0 * opacity) as u8),
+            );
+        }
+    } else {
+        let initial = character_name
+            .chars()
+            .find(|ch| !ch.is_whitespace())
+            .unwrap_or('角')
+            .to_string();
+        painter.text(
+            bounds.center(),
+            Align2::CENTER_CENTER,
+            initial,
+            FontId::new(
+                (bounds.height() * 0.34).clamp(30.0, 64.0),
+                FontKind::Strong.family(),
+            ),
+            with_opacity(fallback_color, opacity),
+        );
+    }
+}
+
+fn with_opacity(color: Color32, opacity: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * opacity.clamp(0.0, 1.0)).round() as u8,
+    )
+}
+
 fn variant_card(
     ui: &mut egui::Ui,
     variant: &CharacterVariant,
     thumbnail: Option<&TextureHandle>,
     palette: Palette,
     width: f32,
+    tone: CharacterTone,
+    character_name: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 210.0), Sense::click());
     let painter = ui.painter_at(rect);
-    paint_glass_card(
+    paint_character_surface(
         &painter,
         rect,
         18.0,
         palette,
+        tone,
         response.hovered(),
         response.has_focus(),
     );
@@ -4628,9 +5249,17 @@ fn variant_card(
         rect.min + Vec2::new(8.0, 8.0),
         Vec2::new(width - 16.0, 112.0),
     );
-    paint_preview_well(&painter, preview, 12.0, palette);
+    painter.rect_filled(preview, 12.0, tone.preview);
+    painter.rect_stroke(
+        preview.shrink(0.5),
+        11.5,
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(tone.base.r(), tone.base.g(), tone.base.b(), 52),
+        ),
+        egui::StrokeKind::Inside,
+    );
     if let Some(texture) = thumbnail {
-        paint_checker(&painter, preview);
         let base = texture.size_vec2();
         let scale = fit_scale(base, preview.size() * 0.92);
         painter.image(
@@ -4658,7 +5287,7 @@ fn variant_card(
             if variant.preview_status == "failed" {
                 palette.danger
             } else {
-                palette.accent
+                tone.base
             },
         );
     }
@@ -4680,7 +5309,10 @@ fn variant_card(
     painter.text(
         egui::pos2(rect.left() + 10.0, preview.bottom() + 10.0),
         Align2::LEFT_TOP,
-        truncate_text(&variant.name, (width - 20.0) / 14.0),
+        truncate_text(
+            &gallery_variant_title(variant, character_name),
+            (width - 20.0) / 14.0,
+        ),
         FontId::new(14.0, FontKind::Strong.family()),
         palette.text,
     );
