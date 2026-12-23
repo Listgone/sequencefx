@@ -4,6 +4,7 @@ mod app;
 mod media;
 mod pipe;
 mod theme;
+mod ui;
 
 use app::SequenceFxApp;
 

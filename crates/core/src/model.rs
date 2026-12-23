@@ -205,6 +205,8 @@ pub struct CharacterTemplate {
     pub placeholder_height: f32,
     pub placeholder_center_x: f32,
     pub placeholder_center_y: f32,
+    /// Horizontally mirror imported expression art before composing it into this master.
+    pub mirror_expression: bool,
     pub created_at: i64,
 }
 
@@ -228,6 +230,11 @@ pub struct CharacterVariant {
     pub preview_height: u32,
     pub preview_fps: f32,
     pub preview_error: String,
+    /// Mirror setting used when this variant was generated.
+    pub mirror_expression: bool,
+    /// Fingerprint of the managed output FLA, used to detect manual edits made in Animate.
+    pub output_modified_at: i64,
+    pub output_size: u64,
     pub created_at: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,

@@ -17,7 +17,7 @@ use crate::model::{
 };
 use crate::{CoreError, Result, grouping::inspect_group};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
@@ -153,6 +153,7 @@ impl Library {
                 placeholder_height REAL NOT NULL DEFAULT 0,
                 placeholder_center_x REAL NOT NULL DEFAULT 0,
                 placeholder_center_y REAL NOT NULL DEFAULT 0,
+                mirror_expression INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS character_variants (
@@ -174,6 +175,9 @@ impl Library {
                 preview_height INTEGER NOT NULL DEFAULT 0,
                 preview_fps REAL NOT NULL DEFAULT 24,
                 preview_error TEXT NOT NULL DEFAULT '',
+                mirror_expression INTEGER NOT NULL DEFAULT 0,
+                output_modified_at INTEGER NOT NULL DEFAULT 0,
+                output_size INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 deleted_at INTEGER
@@ -209,19 +213,19 @@ impl Library {
                     ALTER TABLE effects ADD COLUMN category TEXT NOT NULL DEFAULT 'effect';
                     ALTER TABLE effects ADD COLUMN subtype TEXT;
                     ALTER TABLE effects ADD COLUMN group_name TEXT NOT NULL DEFAULT '';
-                    UPDATE meta SET value = '5' WHERE key = 'schema_version';
+                    UPDATE meta SET value = '6' WHERE key = 'schema_version';
                     ",
                 )?;
             }
             Some("2") => {
                 conn.execute(
-                    "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
+                    "UPDATE meta SET value = '6' WHERE key = 'schema_version'",
                     [],
                 )?;
             }
             Some("3") => {
                 conn.execute(
-                    "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
+                    "UPDATE meta SET value = '6' WHERE key = 'schema_version'",
                     [],
                 )?;
             }
@@ -236,10 +240,11 @@ impl Library {
                     ALTER TABLE expression_items ADD COLUMN preview_error TEXT NOT NULL DEFAULT '';
                     ALTER TABLE expression_items ADD COLUMN preview_center_x REAL NOT NULL DEFAULT 0;
                     ALTER TABLE expression_items ADD COLUMN preview_center_y REAL NOT NULL DEFAULT 0;
-                    UPDATE meta SET value = '5' WHERE key = 'schema_version';
+                    UPDATE meta SET value = '6' WHERE key = 'schema_version';
                     ",
                 )?;
             }
+            Some("5") => {}
             Some(version) => return Err(CoreError::Schema(version.to_string())),
             None => {
                 conn.execute(
@@ -248,6 +253,8 @@ impl Library {
                 )?;
             }
         }
+        ensure_character_sync_columns(&conn)?;
+        conn.execute("UPDATE meta SET value='6' WHERE key='schema_version'", [])?;
         repair_expression_classifications(&conn)?;
         repair_variant_subtypes(&conn)?;
         Ok(library)
@@ -1522,12 +1529,26 @@ impl Library {
         Ok(variants.len())
     }
 
+    /// Controls whether expressions are horizontally mirrored for future generations from this
+    /// master. Existing managed FLA files remain unchanged until explicitly regenerated.
+    pub fn set_character_template_mirror(&self, template_id: i64, mirror: bool) -> Result<()> {
+        let changed = self.connect()?.execute(
+            "UPDATE character_templates SET mirror_expression=?1 WHERE id=?2",
+            params![mirror as i64, template_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::EffectNotFound);
+        }
+        Ok(())
+    }
+
     fn get_character_template_internal(&self, id: i64) -> Result<CharacterTemplate> {
         let conn = self.connect()?;
         conn.query_row(
             "SELECT id, project_id, name, source_path, action_symbol, placeholder_symbol,
                     frame_count, keyframes_json, created_at, placeholder_width,
-                    placeholder_height, placeholder_center_x, placeholder_center_y
+                    placeholder_height, placeholder_center_x, placeholder_center_y,
+                    mirror_expression
              FROM character_templates WHERE id=?1",
             [id],
             |row| {
@@ -1546,6 +1567,7 @@ impl Library {
                     placeholder_height: row.get::<_, f64>(10)? as f32,
                     placeholder_center_x: row.get::<_, f64>(11)? as f32,
                     placeholder_center_y: row.get::<_, f64>(12)? as f32,
+                    mirror_expression: row.get::<_, i64>(13)? != 0,
                 })
             },
         )
@@ -1655,8 +1677,8 @@ impl Library {
                 }
                 transaction.execute(
                     "UPDATE character_variants SET preview_status='queued', preview_error='',
-                        deleted_at=NULL, updated_at=?1 WHERE id=?2",
-                    params![timestamp, existing_id],
+                        deleted_at=NULL, mirror_expression=?1, updated_at=?2 WHERE id=?3",
+                    params![template.mirror_expression as i64, timestamp, existing_id],
                 )?;
                 transaction.execute(
                     "INSERT INTO animate_tasks(kind, target_id, source_path, status, error, created_at, updated_at)
@@ -1677,8 +1699,8 @@ impl Library {
             transaction.execute(
                 "INSERT INTO character_variants(template_id, expression_item_id, name,
                     character_name, action_name, expression_name, expression_symbol, symbol_name,
-                    output_path, frame_count, subtype, created_at, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?11)",
+                    output_path, frame_count, subtype, mirror_expression, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?12)",
                 params![
                     template_id,
                     item_id,
@@ -1690,6 +1712,7 @@ impl Library {
                     symbol_name,
                     template.frame_count as i64,
                     action_subtype,
+                    template.mirror_expression as i64,
                     timestamp
                 ],
             )?;
@@ -1718,6 +1741,78 @@ impl Library {
         }
         transaction.commit()?;
         let _ = pack;
+        Ok(queued)
+    }
+
+    /// Detects output FLA files that were adjusted and saved manually in Animate, then queues a
+    /// preview-only rebuild without overwriting the user's edits.
+    pub fn queue_modified_variant_previews(&self) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let rows = {
+            let mut statement = conn.prepare(
+                "SELECT id, output_path, output_modified_at, output_size, preview_status
+                 FROM character_variants WHERE deleted_at IS NULL ORDER BY id",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?.max(0) as u64,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let transaction = conn.transaction()?;
+        let timestamp = now_ms();
+        let mut queued = 0usize;
+        for (id, output_path, recorded_modified_at, recorded_size, preview_status) in rows {
+            let path = PathBuf::from(output_path);
+            if !path.is_file() {
+                continue;
+            }
+            let metadata = fs::metadata(&path)?;
+            let modified_at = file_modified_ms(&path)?;
+            let size = metadata.len();
+            if recorded_modified_at == 0 && recorded_size == 0 && preview_status == "ready" {
+                // First scan after upgrading an older library: existing cache is the baseline.
+                transaction.execute(
+                    "UPDATE character_variants SET output_modified_at=?1, output_size=?2 WHERE id=?3",
+                    params![modified_at, size as i64, id],
+                )?;
+                continue;
+            }
+            if recorded_modified_at == modified_at && recorded_size == size {
+                continue;
+            }
+            let already_working: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM animate_tasks
+                    WHERE kind='variant_preview' AND target_id=?1
+                        AND status IN ('queued','rendering'))",
+                [id],
+                |row| row.get(0),
+            )?;
+            if already_working {
+                continue;
+            }
+            transaction.execute(
+                "UPDATE character_variants SET preview_status='queued', preview_error='',
+                    output_modified_at=?1, output_size=?2, updated_at=?3 WHERE id=?4",
+                params![modified_at, size as i64, timestamp, id],
+            )?;
+            transaction.execute(
+                "INSERT INTO animate_tasks(kind, target_id, source_path, status, error, created_at, updated_at)
+                 VALUES('variant_preview', ?1, ?2, 'queued', '', ?3, ?3)
+                 ON CONFLICT(kind, target_id) DO UPDATE SET
+                    source_path=excluded.source_path, status='queued', error='',
+                    updated_at=excluded.updated_at",
+                params![id, path.to_string_lossy(), timestamp],
+            )?;
+            queued += 1;
+        }
+        transaction.commit()?;
         Ok(queued)
     }
 
@@ -1754,7 +1849,8 @@ impl Library {
             "SELECT id, template_id, expression_item_id, name, character_name, action_name,
                     expression_name, expression_symbol, symbol_name, output_path, frame_count,
                     subtype, preview_status, preview_frame_count, preview_width, preview_height,
-                    preview_fps, preview_error, created_at, updated_at, deleted_at
+                    preview_fps, preview_error, created_at, updated_at, deleted_at,
+                    mirror_expression, output_modified_at, output_size
              FROM character_variants WHERE id=?1",
             [id],
             |row| {
@@ -1777,6 +1873,9 @@ impl Library {
                     preview_height: row.get::<_, i64>(15)?.max(0) as u32,
                     preview_fps: row.get(16)?,
                     preview_error: row.get(17)?,
+                    mirror_expression: row.get::<_, i64>(21)? != 0,
+                    output_modified_at: row.get(22)?,
+                    output_size: row.get::<_, i64>(23)?.max(0) as u64,
                     created_at: row.get(18)?,
                     updated_at: row.get(19)?,
                     deleted_at: row.get(20)?,
@@ -1950,20 +2049,23 @@ impl Library {
                             ))
                         },
                     )?;
-                let (action_symbol, placeholder_symbol, keyframes) = transaction.query_row(
-                    "SELECT template.action_symbol, template.placeholder_symbol, template.keyframes_json
+                let (action_symbol, placeholder_symbol, keyframes, mirror_expression) = transaction
+                    .query_row(
+                        "SELECT template.action_symbol, template.placeholder_symbol,
+                            template.keyframes_json, template.mirror_expression
                      FROM character_variants variant
                      JOIN character_templates template ON template.id=variant.template_id
                      WHERE variant.id=?1",
-                    [target_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )?;
+                        [target_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, i64>(3)? != 0,
+                            ))
+                        },
+                    )?;
                 let keyframes: Vec<CompositionKeyframe> =
                     serde_json::from_str(&keyframes).unwrap_or_default();
                 let placements = keyframes
@@ -2027,7 +2129,12 @@ impl Library {
                 }
                 let scale = (placeholder_width / expression_width)
                     .min(placeholder_height / expression_height);
-                let translate_x = placeholder_center_x - scale * expression_center_x;
+                let scale_x = if mirror_expression { -scale } else { scale };
+                let translate_x = if mirror_expression {
+                    placeholder_center_x + scale * expression_center_x
+                } else {
+                    placeholder_center_x - scale * expression_center_x
+                };
                 // Expression art is registered from the brow/skull downward. Aligning the lower
                 // visual edge keeps eyes below a hood that overlays the upper slot while avoiding
                 // any assumptions about one particular expression pack's canvas size.
@@ -2039,8 +2146,8 @@ impl Library {
                     .map(|frame| {
                         let m = &frame.matrix;
                         CompositionMatrix {
-                            a: m.a * scale,
-                            b: m.b * scale,
+                            a: m.a * scale_x,
+                            b: m.b * scale_x,
                             c: m.c * scale,
                             d: m.d * scale,
                             tx: m.a * translate_x + m.c * translate_y + m.tx,
@@ -2062,8 +2169,9 @@ impl Library {
                 task.above_counts_json =
                     serde_json::to_string(&placements).unwrap_or_else(|_| "[]".into());
                 transaction.execute(
-                    "UPDATE character_variants SET preview_status='queued', preview_error='', updated_at=?1 WHERE id=?2",
-                    params![timestamp, target_id],
+                    "UPDATE character_variants SET preview_status='queued', preview_error='',
+                        mirror_expression=?1, updated_at=?2 WHERE id=?3",
+                    params![mirror_expression as i64, timestamp, target_id],
                 )?;
             }
             "variant_preview" => {
@@ -2204,6 +2312,7 @@ impl Library {
                         &format!("成品已生成，但写入校准矩阵失败：{patch_error}"),
                     );
                 }
+                record_variant_output(&conn, target_id, Path::new(&output_path))?;
                 conn.execute(
                     "UPDATE animate_tasks SET status='done', error='', updated_at=?1 WHERE id=?2",
                     params![timestamp, task_id],
@@ -2432,6 +2541,47 @@ fn repair_expression_classifications(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn ensure_character_sync_columns(conn: &Connection) -> Result<()> {
+    for (table, column, declaration) in [
+        (
+            "character_templates",
+            "mirror_expression",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "character_variants",
+            "mirror_expression",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "character_variants",
+            "output_modified_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "character_variants",
+            "output_size",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        let exists = {
+            let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|name| name == column)
+        };
+        if !exists {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn repair_variant_subtypes(conn: &Connection) -> Result<()> {
     conn.execute(
         "UPDATE character_variants SET subtype=(
@@ -2568,6 +2718,24 @@ fn compact_number(value: f64) -> String {
     } else {
         formatted
     }
+}
+
+fn file_modified_ms(path: &Path) -> Result<i64> {
+    Ok(fs::metadata(path)?
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0))
+}
+
+fn record_variant_output(conn: &Connection, variant_id: i64, path: &Path) -> Result<()> {
+    let metadata = fs::metadata(path)?;
+    conn.execute(
+        "UPDATE character_variants SET output_modified_at=?1, output_size=?2 WHERE id=?3",
+        params![file_modified_ms(path)?, metadata.len() as i64, variant_id],
+    )?;
+    Ok(())
 }
 
 fn opaque_bounds(image: &image::RgbaImage) -> Option<(u32, u32, u32, u32)> {
@@ -2992,7 +3160,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "5");
+        assert_eq!(version, "6");
     }
 
     #[test]
@@ -3279,12 +3447,16 @@ mod tests {
     fn regenerating_reuses_the_variant_record_instead_of_creating_duplicates() {
         let temp = TestDirectory::new("regenerate-variant");
         let library = Library::open(temp.0.join("library")).unwrap();
+        let pack_path = temp.0.join("pack.fla");
+        let role_path = temp.0.join("role.fla");
+        fs::write(&pack_path, b"pack").unwrap();
+        fs::write(&role_path, b"role").unwrap();
         {
             let conn = library.connect().unwrap();
             conn.execute(
                 "INSERT INTO expression_packs(path,name,file_size,modified_at,indexed_at)
-                 VALUES('pack.fla','表情包',1,1,1)",
-                [],
+                 VALUES(?1,'表情包',1,1,1)",
+                [pack_path.to_string_lossy()],
             )
             .unwrap();
             let pack_id = conn.last_insert_rowid();
@@ -3298,8 +3470,8 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO fla_projects(path,name,character_name,file_size,modified_at,indexed_at)
-                 VALUES('role.fla','角色','角色',1,1,1)",
-                [],
+                 VALUES(?1,'角色','角色',1,1,1)",
+                [role_path.to_string_lossy()],
             )
             .unwrap();
             let project_id = conn.last_insert_rowid();
@@ -3313,10 +3485,10 @@ mod tests {
                 "INSERT INTO character_templates(project_id,name,source_path,action_symbol,
                     placeholder_symbol,frame_count,keyframes_json,placeholder_width,
                     placeholder_height,placeholder_center_x,placeholder_center_y,created_at)
-                 VALUES(?1,'角色 · 角色动作','role.fla','角色','占位',1,
+                 VALUES(?1,'角色 · 角色动作',?2,'角色','占位',1,
                     '[{\"frame_index\":0,\"above_count\":0,\"matrix\":{\"a\":1,\"b\":0,\"c\":0,\"d\":1,\"tx\":0,\"ty\":0}}]',
                     100,80,50,40,1)",
-                [project_id],
+                params![project_id, role_path.to_string_lossy()],
             )
             .unwrap();
         }
@@ -3386,5 +3558,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(task_status, "queued");
+        library
+            .set_character_template_mirror(template_id, true)
+            .unwrap();
+        let mirrored = library.claim_next_animate_task().unwrap().unwrap();
+        let matrices: Vec<CompositionMatrix> =
+            serde_json::from_str(&mirrored.keyframes_json).unwrap();
+        assert!((matrices[0].a + 1.0).abs() < 0.001);
+        assert!((matrices[0].tx - 100.0).abs() < 0.001);
+        assert_eq!(
+            library.list_character_variants().unwrap()[0].mirror_expression,
+            true
+        );
+        let edited_output = active[0].output_path.clone();
+        fs::create_dir_all(edited_output.parent().unwrap()).unwrap();
+        fs::write(&edited_output, b"manual-animate-edit").unwrap();
+        library
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE character_variants SET preview_status='ready',
+                    output_modified_at=1, output_size=1 WHERE id=?1",
+                [original.id],
+            )
+            .unwrap();
+        assert_eq!(library.queue_modified_variant_previews().unwrap(), 1);
+        assert_eq!(
+            library.list_character_variants().unwrap()[0].preview_status,
+            "queued"
+        );
     }
 }
