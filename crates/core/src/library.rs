@@ -1724,7 +1724,11 @@ impl Library {
             )?;
         }
         let mut queued = 0usize;
+        let mut seen_symbols = std::collections::HashSet::<String>::new();
         for (item_id, expression_symbol, expression_name, _expression_subtype, _, _) in items {
+            if !seen_symbols.insert(expression_symbol.clone()) {
+                continue;
+            }
             let existing = transaction
                 .query_row(
                     "SELECT id, preview_status, output_path, deleted_at FROM character_variants
@@ -1741,14 +1745,51 @@ impl Library {
                     },
                 )
                 .optional()?;
-            if let Some((existing_id, status, output_path, _was_deleted)) = existing {
+            if let Some((existing_id, status, output_path, was_deleted)) = existing {
                 if matches!(status.as_str(), "queued" | "rendering") {
                     continue;
+                }
+                let output = PathBuf::from(output_path);
+                if was_deleted.is_none() && status == "ready" && output.is_file() {
+                    // Incremental generation: completed products are kept untouched. This also
+                    // preserves manual adjustments made in Animate.
+                    continue;
+                }
+                if was_deleted.is_none() && status == "failed" && output.is_file() {
+                    let latest_kind = transaction
+                        .query_row(
+                            "SELECT kind FROM animate_tasks
+                             WHERE target_id=?1 AND kind IN ('variant_generate','variant_preview')
+                             ORDER BY updated_at DESC, id DESC LIMIT 1",
+                            [existing_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    if latest_kind.as_deref() == Some("variant_preview") {
+                        transaction.execute(
+                            "UPDATE character_variants SET preview_status='queued',
+                                preview_error='', updated_at=?1 WHERE id=?2",
+                            params![timestamp, existing_id],
+                        )?;
+                        transaction.execute(
+                            "INSERT INTO animate_tasks(kind, target_id, source_path, status, error, created_at, updated_at)
+                             VALUES('variant_preview', ?1, ?2, 'queued', '', ?3, ?3)
+                             ON CONFLICT(kind, target_id) DO UPDATE SET
+                                source_path=excluded.source_path, status='queued', error='',
+                                updated_at=excluded.updated_at",
+                            params![
+                                existing_id,
+                                output.to_string_lossy(),
+                                timestamp
+                            ],
+                        )?;
+                        queued += 1;
+                        continue;
+                    }
                 }
                 // Rebuild the same managed record in place. This updates expressions after a
                 // corrected master and reuses a matching recycle-bin record instead of creating
                 // duplicate visible cards.
-                let output = PathBuf::from(output_path);
                 let managed_root = self.sfx_dir().join("variants");
                 if output.parent().and_then(Path::parent) == Some(managed_root.as_path())
                     && output.is_file()
@@ -4253,6 +4294,22 @@ mod tests {
             library.list_character_variants().unwrap()[0].preview_status,
             "queued"
         );
+        library
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE character_variants SET preview_status='ready' WHERE id=?1",
+                [original.id],
+            )
+            .unwrap();
+        // Re-clicking Generate must skip completed products and preserve manual FLA edits.
+        assert_eq!(
+            library
+                .queue_character_variants(template_id, pack_id)
+                .unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&edited_output).unwrap(), b"manual-animate-edit");
     }
 
     #[test]

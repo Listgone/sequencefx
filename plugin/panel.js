@@ -140,14 +140,28 @@
     });
   }
 
-  async function loadEffects() {
-    if (!state.connected || state.loading) return;
+  async function loadEffects(manualRefresh) {
+    if (!state.connected) {
+      if (manualRefresh) showToast("尚未连接 SequenceFX 主程序。", true);
+      return;
+    }
+    if (state.loading) {
+      if (manualRefresh) showToast("正在刷新素材与角色…", false);
+      return;
+    }
     state.loading = true;
+    let succeeded = false;
+    if (manualRefresh) {
+      elements.refresh.disabled = true;
+      elements.refresh.classList.add("is-refreshing");
+      elements.refresh.setAttribute("aria-busy", "true");
+    }
     try {
       const response = await request("list", { query: state.query });
       state.effects = response.effects || [];
       state.variants = response.variants || [];
       state.variantThumbnails = response.variant_thumbnails || {};
+      succeeded = true;
       // The panel re-reads the library every 4 seconds. Rebuild cards only when the payload
       // actually changed so images, focus and hover state stay stable between polls.
       if (renderKey() !== state.renderedKey) renderEffects();
@@ -155,6 +169,17 @@
       showToast(error.message, true);
     } finally {
       state.loading = false;
+      if (manualRefresh) {
+        elements.refresh.classList.remove("is-refreshing");
+        elements.refresh.removeAttribute("aria-busy");
+        elements.refresh.disabled = !state.connected;
+        if (succeeded) {
+          showToast(
+            "已刷新 · " + state.effects.length + " 个素材 / " + state.variants.length + " 个成品角色",
+            false
+          );
+        }
+      }
     }
   }
 
@@ -524,7 +549,18 @@
         task_error: ok ? "" : String(result || "Animate 未返回代理结果。").replace(/^ERR\|/, ""),
       });
       if (ok) await loadEffects();
-      showToast(ok ? "Animate 已完成一个代理任务。" : "Animate 代理任务失败。", !ok);
+      const taskLabel = task.kind === "variant_generate"
+        ? "成品合成完成"
+        : task.kind === "variant_preview"
+          ? "成品预览已更新"
+          : task.kind === "expression_preview"
+            ? "表情预览已完成"
+            : "母版校准已完成";
+      const failure = String(result || "Animate 未返回代理结果。").replace(/^ERR\|/, "");
+      showToast(
+        ok ? taskLabel + "：" + task.symbol_name : "处理失败：" + task.symbol_name + " · " + failure,
+        !ok
+      );
     } catch (_) {
       // Connection failures are surfaced by the connection banner and normal reconnect loop.
     } finally {
@@ -794,7 +830,7 @@
     if (state.roleFilter) state.filter = "character";
     renderEffects();
   });
-  elements.refresh.addEventListener("click", loadEffects);
+  elements.refresh.addEventListener("click", () => loadEffects(true));
   window.setInterval(() => {
     if (state.connected && !state.inserting && !state.agentBusy) loadEffects();
   }, 4000);

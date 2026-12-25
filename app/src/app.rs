@@ -39,13 +39,6 @@ enum MainView {
     Settings,
 }
 
-/// Short-lived page transition. Content eases in with a small slide and fade.
-struct ViewTransition {
-    started: Instant,
-    duration: f32,
-    direction: f32,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharacterSection {
     Products,
@@ -240,7 +233,6 @@ pub struct SequenceFxApp {
     trash_selection: HashSet<TrashItem>,
     confirm_purge: Option<Vec<TrashItem>>,
     last_frame_time: Instant,
-    view_transition: Option<ViewTransition>,
     settings_usage: Option<StorageUsage>,
     settings_usage_failed: bool,
     animate_launching: bool,
@@ -315,7 +307,6 @@ impl SequenceFxApp {
             trash_selection: HashSet::new(),
             confirm_purge: None,
             last_frame_time: Instant::now(),
-            view_transition: None,
             settings_usage: None,
             settings_usage_failed: false,
             animate_launching: false,
@@ -377,7 +368,6 @@ impl SequenceFxApp {
         self.editing_background = None;
         self.pending_background_import = None;
         self.preview = None;
-        self.view_transition = None;
         self.settings_usage = None;
         self.settings_usage_failed = false;
         self.thumbnails.clear();
@@ -403,6 +393,12 @@ impl SequenceFxApp {
         let result = library.snapshot().map_err(|error| error.to_string());
         match result {
             Ok(snapshot) => {
+                let previous_expressions = self
+                    .expression_packs
+                    .iter()
+                    .flat_map(|pack| pack.items.iter())
+                    .map(|item| (item.id, item.preview_status.clone()))
+                    .collect::<std::collections::HashMap<_, _>>();
                 let previous_variants = self
                     .character_variants
                     .iter()
@@ -428,6 +424,48 @@ impl SequenceFxApp {
                 self.character_templates = snapshot.character_templates;
                 self.character_variants = snapshot.character_variants;
                 self.trashed_character_variants = snapshot.trashed_character_variants;
+                let expression_completed = self
+                    .expression_packs
+                    .iter()
+                    .flat_map(|pack| pack.items.iter())
+                    .filter(|item| {
+                        previous_expressions.get(&item.id).is_some_and(|old| {
+                            matches!(old.as_str(), "queued" | "rendering")
+                                && item.preview_status == "ready"
+                        })
+                    })
+                    .count();
+                let expression_failed = self
+                    .expression_packs
+                    .iter()
+                    .flat_map(|pack| pack.items.iter())
+                    .filter(|item| {
+                        previous_expressions.get(&item.id).is_some_and(|old| {
+                            matches!(old.as_str(), "queued" | "rendering")
+                                && item.preview_status == "failed"
+                        })
+                    })
+                    .count();
+                let variant_completed = self
+                    .character_variants
+                    .iter()
+                    .filter(|variant| {
+                        previous_variants.get(&variant.id).is_some_and(|old| {
+                            matches!(old.0.as_str(), "queued" | "rendering")
+                                && variant.preview_status == "ready"
+                        })
+                    })
+                    .count();
+                let variant_failed = self
+                    .character_variants
+                    .iter()
+                    .filter(|variant| {
+                        previous_variants.get(&variant.id).is_some_and(|old| {
+                            matches!(old.0.as_str(), "queued" | "rendering")
+                                && variant.preview_status == "failed"
+                        })
+                    })
+                    .count();
                 let changed_variants = self
                     .character_variants
                     .iter()
@@ -522,6 +560,36 @@ impl SequenceFxApp {
                         self.view = MainView::Library;
                         self.preview = None;
                     }
+                }
+                let mut completed = Vec::new();
+                if expression_completed > 0 {
+                    completed.push(format!("{expression_completed} 个表情预览"));
+                }
+                if variant_completed > 0 {
+                    completed.push(format!("{variant_completed} 个成品角色"));
+                }
+                let mut failed = Vec::new();
+                if expression_failed > 0 {
+                    failed.push(format!("{expression_failed} 个表情预览"));
+                }
+                if variant_failed > 0 {
+                    failed.push(format!("{variant_failed} 个成品角色"));
+                }
+                if !completed.is_empty() || !failed.is_empty() {
+                    let mut message = String::new();
+                    if !completed.is_empty() {
+                        message.push_str(&format!("已完成 {}。", completed.join("、")));
+                    }
+                    if !failed.is_empty() {
+                        if !message.is_empty() {
+                            message.push(' ');
+                        }
+                        message.push_str(&format!(
+                            "失败 {}；再次点击“生成”或“预览”只处理失败、缺失或新增项。",
+                            failed.join("、")
+                        ));
+                    }
+                    self.notify(message, !failed.is_empty());
                 }
             }
             Err(error) => self.notify(error, true),
@@ -824,7 +892,6 @@ impl SequenceFxApp {
                 self.detail_form = Some(DetailForm::from_effect(&effect));
                 self.detail_effect = Some(effect);
                 self.view = MainView::Detail;
-                self.start_view_transition(1.0);
                 self.request_preview_window(ctx);
             }
             Err(error) => self.notify(error.to_string(), true),
@@ -1540,7 +1607,7 @@ impl SequenceFxApp {
                                         if ui
                                             .add(ButtonStyle::secondary(orientation_label, palette))
                                             .on_hover_text(
-                                                "自动：对比占位图与表情预览，明显反向时先水平翻转\n正向：强制不翻转\n翻转：强制水平翻转\n切换后会重新合成该母版的现有成品",
+                                                "自动：对比占位图与表情预览，明显反向时先水平翻转\n正向：强制不翻转\n翻转：强制水平翻转\n同一角色的各动作建议保持同一朝向；切换后会重建该母版的现有成品",
                                             )
                                             .clicked()
                                         {
@@ -1821,16 +1888,21 @@ impl SequenceFxApp {
         if let Some((template_id, pack_id)) = compose_template {
             if let Some(library) = self.library.clone() {
                 match library.queue_character_variants(template_id, pack_id) {
-                    Ok(0) => self.notify("这个表情包没有新的推荐表情可生成。", false),
+                    Ok(0) => self.notify(
+                        "这个表情包的可用成品已经完成；没有新增、失败或缺失项需要重新合成。",
+                        false,
+                    ),
                     Ok(count) => {
                         self.refresh();
                         let auto_launch = self.settings.auto_launch_animate;
                         self.notify(
                             if auto_launch {
-                                format!("已加入 {count} 个成品任务，正在唤起 Adobe Animate…")
+                                format!(
+                                    "已为 {count} 个新增或失败成品入队，已完成项保持不变；正在唤起 Animate…"
+                                )
                             } else {
                                 format!(
-                                    "已加入 {count} 个成品任务；Animate 面板会依次合成并导出预览。"
+                                    "已仅为 {count} 个新增、失败或缺失成品加入任务；已完成项保持不变。"
                                 )
                             },
                             false,
@@ -2859,13 +2931,7 @@ impl eframe::App for SequenceFxApp {
                     || (variant.preview_status == "missing"
                         && now_epoch_ms.saturating_sub(variant.updated_at) < 30_000)
             });
-        let character_surface = self.view == MainView::Expressions
-            || (self.view == MainView::Library
-                && self.category_filter == Some(AssetCategory::Character));
-        if has_character_work
-            && character_surface
-            && self.last_disk_refresh.elapsed() >= Duration::from_millis(650)
-        {
+        if has_character_work && self.last_disk_refresh.elapsed() >= Duration::from_millis(650) {
             self.last_disk_refresh = Instant::now();
             self.refresh();
         }
@@ -2933,20 +2999,6 @@ impl eframe::App for SequenceFxApp {
 }
 
 impl SequenceFxApp {
-    fn page_rank(&self) -> i32 {
-        match self.view {
-            MainView::Library => match self.category_filter {
-                Some(AssetCategory::Character) => 1,
-                Some(AssetCategory::Background) => 3,
-                _ => 0,
-            },
-            MainView::Expressions => 2,
-            MainView::Detail => 1,
-            MainView::Trash => 4,
-            MainView::Settings => 5,
-        }
-    }
-
     /// 0.0 disables motion; otherwise a multiplier around 1.0 for animation durations.
     fn motion_scale(&self) -> f32 {
         if self.settings.animations {
@@ -2954,24 +3006,6 @@ impl SequenceFxApp {
         } else {
             0.0
         }
-    }
-
-    fn start_view_transition(&mut self, direction: f32) {
-        let scale = self.motion_scale();
-        if scale <= 0.0 {
-            self.view_transition = None;
-            return;
-        }
-        self.view_transition = Some(ViewTransition {
-            started: Instant::now(),
-            duration: 0.28 * scale,
-            direction,
-        });
-    }
-
-    fn transition_between(&mut self, from_rank: i32, to_rank: i32) {
-        let direction = if to_rank >= from_rank { 1.0 } else { -1.0 };
-        self.start_view_transition(direction);
     }
 
     fn set_theme(&mut self, ctx: &Context, theme: ThemeKind) {
@@ -2985,7 +3019,6 @@ impl SequenceFxApp {
     }
 
     fn select_category(&mut self, category: Option<AssetCategory>) {
-        let from_rank = self.page_rank();
         self.view = MainView::Library;
         self.category_filter = category;
         self.character_filter = None;
@@ -2995,36 +3028,29 @@ impl SequenceFxApp {
         self.favorites_only = false;
         self.close_detail();
         self.refresh();
-        self.transition_between(from_rank, self.page_rank());
     }
 
     fn select_expressions(&mut self) {
-        let from_rank = self.page_rank();
         self.close_detail();
         self.category_filter = None;
         self.active_tag = None;
         self.favorites_only = false;
         self.view = MainView::Expressions;
         self.refresh();
-        self.transition_between(from_rank, self.page_rank());
     }
 
     fn select_trash(&mut self) {
-        let from_rank = self.page_rank();
         self.close_detail();
         self.view = MainView::Trash;
         self.refresh();
-        self.transition_between(from_rank, self.page_rank());
     }
 
     fn select_settings(&mut self) {
-        let from_rank = self.page_rank();
         self.close_detail();
         self.view = MainView::Settings;
         self.settings_usage = None;
         self.animate_path_checked = false;
         self.refresh();
-        self.transition_between(from_rank, self.page_rank());
     }
 
     fn render_top(&mut self, ctx: &Context) {
@@ -3251,34 +3277,12 @@ impl SequenceFxApp {
                     28.0,
                 );
                 let inner = rect.shrink(24.0);
-                let mut content_offset = Vec2::ZERO;
-                let mut content_opacity = 1.0_f32;
-                if let Some(transition) = &self.view_transition {
-                    let progress = (transition.started.elapsed().as_secs_f32()
-                        / transition.duration.max(0.001))
-                    .clamp(0.0, 1.0);
-                    if progress >= 1.0 {
-                        self.view_transition = None;
-                    } else {
-                        let eased = 1.0 - (1.0 - progress).powi(3);
-                        content_opacity = 0.22 + 0.78 * eased;
-                        content_offset = Vec2::new(
-                            transition.direction * (1.0 - eased) * 22.0,
-                            (1.0 - eased) * 10.0,
-                        );
-                        ctx.request_repaint_after(Duration::from_millis(16));
-                    }
-                }
-                let content_rect = inner.translate(content_offset);
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(content_rect)
+                        .max_rect(inner)
                         .layout(Layout::top_down(Align::Min)),
                 );
                 content_ui.set_clip_rect(inner);
-                if content_opacity < 1.0 {
-                    content_ui.multiply_opacity(content_opacity);
-                }
                 match self.view {
                     MainView::Library | MainView::Expressions => {
                         self.render_library_grid(&mut content_ui, ctx)
@@ -3546,14 +3550,7 @@ impl SequenceFxApp {
                             if segment_tab(ui, label, self.character_section == section, palette)
                                 && self.character_section != section
                             {
-                                let rank = |value: CharacterSection| match value {
-                                    CharacterSection::Products => 0,
-                                    CharacterSection::Templates => 1,
-                                    CharacterSection::Sources => 2,
-                                };
-                                let from = rank(self.character_section);
                                 self.character_section = section;
-                                self.transition_between(from, rank(section));
                             }
                         }
                     });
@@ -3678,7 +3675,6 @@ impl SequenceFxApp {
         ui.horizontal(|ui| {
             if ui.add(ButtonStyle::secondary("返回", palette)).clicked() {
                 self.close_detail();
-                self.start_view_transition(-1.0);
             }
             ui.add_space(SPACE_S);
             ui.label(
@@ -4776,7 +4772,7 @@ impl SequenceFxApp {
                                     settings_section_header(
                                         ui,
                                         "外观与动效",
-                                        "切换界面主题，并控制页面切换、悬停与提示动效。",
+                                        "切换界面主题，并控制导航、卡片与提示动效。",
                                         palette,
                                     );
                                     ui.add_space(SPACE_M);
@@ -4817,7 +4813,7 @@ impl SequenceFxApp {
                                         palette,
                                         "settings-animations",
                                         "启用界面动效",
-                                        "页面切换、导航指示条、卡片悬停与提示淡入淡出",
+                                        "导航指示条、角色转台、卡片悬停与提示淡入淡出；页面内容即时切换，不整页滑动",
                                         &mut self.settings.animations,
                                     ) {
                                         preferences_changed = true;
@@ -5387,7 +5383,6 @@ impl SequenceFxApp {
             self.settings.reset_preferences();
             self.settings.save();
             self.palette = apply_theme(ctx, self.settings.theme);
-            self.view_transition = None;
             self.settings_usage = None;
             self.settings_usage_failed = false;
             self.animate_path_checked = false;

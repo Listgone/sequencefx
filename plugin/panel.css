@@ -462,6 +462,22 @@ body {
   color: #ffd7d3;
 }
 
+.icon-button.is-refreshing svg {
+  animation: sequencefx-refresh-spin 0.7s linear infinite;
+}
+
+@keyframes sequencefx-refresh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .icon-button.is-refreshing svg {
+    animation: none;
+  }
+}
+
 @media (max-width: 280px) {
   .brand span,
   .hint {
