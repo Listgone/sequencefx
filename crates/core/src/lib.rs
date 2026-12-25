@@ -20,7 +20,7 @@ pub use grouping::{
     inspect_group, scan_inputs,
 };
 pub use ipc::{BridgeRequest, BridgeResponse, EffectSummary, MaterializedEffect};
-pub use library::Library;
+pub use library::{Library, LibrarySnapshot, StorageUsage};
 pub use model::{
     AnimateTask, AssetCategory, BackgroundAsset, BackgroundPatch, CharacterTemplate,
     CharacterVariant, CompositionKeyframe, CompositionMatrix, Effect, EffectPatch, ExpressionItem,
@@ -39,17 +39,16 @@ pub fn decode_preview(path: &std::path::Path, max_side: u32) -> Result<image::Rg
     let image = reader
         .decode()
         .map_err(|err| CoreError::Image(format!("{}：{err}", path.display())))?;
-    let rgba = image.to_rgba8();
-    if rgba.width().max(rgba.height()) <= max_side {
-        return Ok(rgba);
+    let longest = image.width().max(image.height());
+    if longest <= max_side {
+        return Ok(image.to_rgba8());
     }
-    let ratio = max_side as f32 / rgba.width().max(rgba.height()) as f32;
-    let width = (rgba.width() as f32 * ratio).round().max(1.0) as u32;
-    let height = (rgba.height() as f32 * ratio).round().max(1.0) as u32;
-    Ok(image::imageops::resize(
-        &rgba,
-        width,
-        height,
-        image::imageops::FilterType::Triangle,
-    ))
+    // Resize in the decoded colour type before expanding to RGBA so large source frames do
+    // not allocate a second full-size buffer.
+    let ratio = max_side as f32 / longest as f32;
+    let width = (image.width() as f32 * ratio).round().max(1.0) as u32;
+    let height = (image.height() as f32 * ratio).round().max(1.0) as u32;
+    Ok(image
+        .resize_exact(width, height, image::imageops::FilterType::Triangle)
+        .to_rgba8())
 }

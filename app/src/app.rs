@@ -6,27 +6,28 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, ComboBox, Context, DragValue, FontId, Frame, Layout, Margin,
+    self, Align, Align2, Color32, ComboBox, Context, DragValue, FontId, Frame, Id, Layout, Margin,
     RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
 };
 use sequencefx_core::{
     AssetCategory, BackgroundAsset, BackgroundPatch, CharacterTemplate, CharacterVariant, Effect,
-    EffectPatch, ExpressionPack, FlaAction, FlaProject, GroupIssue, ImportGroup, ImportRequest,
-    Library, export_effect, frame_sort_key, group_files, scan_inputs,
+    EffectPatch, ExpressionPack, FlaProject, GroupIssue, ImportGroup, ImportRequest, Library,
+    StorageUsage, export_effect, frame_sort_key, group_files, scan_inputs,
 };
 
+use crate::animate::{self, LaunchOutcome};
 use crate::media::{
     PreviewDecoder, PreviewSession, StageBackground, ThumbnailLoader, ThumbnailResult,
 };
-use crate::pipe::start_bridge;
+use crate::pipe::{last_activity_ms, start_bridge};
 use crate::theme::{
     FontKind, Palette, SPACE_2XL, SPACE_L, SPACE_M, SPACE_S, SPACE_XL, SPACE_XS, Settings,
-    apply_theme, install_fonts, paint_ambient_background,
+    ThemeKind, apply_theme, install_fonts, paint_ambient_background,
 };
 use crate::ui::{
     CharacterTone, GlassKind, character_tone, glass_frame, paint_character_surface,
-    paint_glass_card, paint_glass_glint, paint_glass_panel, paint_preview_well, paint_quad_fill,
-    paint_quad_outline, paint_quad_texture, paint_soft_glow,
+    paint_glass_card, paint_glass_panel, paint_quad_fill, paint_quad_outline, paint_quad_texture,
+    paint_soft_glow,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,14 @@ enum MainView {
     Expressions,
     Detail,
     Trash,
+    Settings,
+}
+
+/// Short-lived page transition. Content eases in with a small slide and fade.
+struct ViewTransition {
+    started: Instant,
+    duration: f32,
+    direction: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +56,7 @@ enum CharacterSection {
 struct Toast {
     message: String,
     error: bool,
+    created: Instant,
     expires: Instant,
 }
 
@@ -119,6 +129,7 @@ enum AsyncEvent {
     ScanDone(Result<Vec<ImportGroup>, String>),
     ImportDone(Result<usize, String>),
     ExportDone(Result<PathBuf, String>),
+    AnimateLaunched(Result<LaunchOutcome, String>),
 }
 
 struct ReviewGroup {
@@ -184,8 +195,6 @@ pub struct SequenceFxApp {
     trashed_character_variants: Vec<CharacterVariant>,
     expression_preview_paths: std::collections::HashMap<i64, Vec<PathBuf>>,
     variant_preview_paths: std::collections::HashMap<i64, Vec<PathBuf>>,
-    variant_display_frames: std::collections::HashMap<i64, usize>,
-    character_animation_origin: Instant,
     last_disk_refresh: Instant,
     last_output_scan: Instant,
     variant_pack_choices: std::collections::HashMap<i64, i64>,
@@ -204,6 +213,9 @@ pub struct SequenceFxApp {
     selected_character: Option<String>,
     expanded_character: Option<String>,
     reveal_character_actions: bool,
+    variant_selection: HashSet<i64>,
+    variant_select_anchor: Option<i64>,
+    variant_selection_mode: bool,
     background_filter: Option<String>,
     season_filter: Option<String>,
     search: String,
@@ -226,13 +238,19 @@ pub struct SequenceFxApp {
     trash_selection: HashSet<TrashItem>,
     confirm_purge: Option<Vec<TrashItem>>,
     last_frame_time: Instant,
+    view_transition: Option<ViewTransition>,
+    settings_usage: Option<StorageUsage>,
+    settings_usage_failed: bool,
+    animate_launching: bool,
+    animate_path_checked: bool,
+    detected_animate_path: Option<PathBuf>,
 }
 
 impl SequenceFxApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
         let mut settings = Settings::load();
-        let palette = apply_theme(&cc.egui_ctx, settings.dark);
+        let palette = apply_theme(&cc.egui_ctx, settings.theme);
         let (events_tx, events_rx) = mpsc::channel();
         let root_shared = Arc::new(RwLock::new(None));
         start_bridge(Arc::clone(&root_shared));
@@ -250,8 +268,6 @@ impl SequenceFxApp {
             trashed_character_variants: Vec::new(),
             expression_preview_paths: std::collections::HashMap::new(),
             variant_preview_paths: std::collections::HashMap::new(),
-            variant_display_frames: std::collections::HashMap::new(),
-            character_animation_origin: Instant::now(),
             last_disk_refresh: Instant::now(),
             last_output_scan: Instant::now(),
             variant_pack_choices: std::collections::HashMap::new(),
@@ -270,6 +286,9 @@ impl SequenceFxApp {
             selected_character: None,
             expanded_character: None,
             reveal_character_actions: false,
+            variant_selection: HashSet::new(),
+            variant_select_anchor: None,
+            variant_selection_mode: false,
             background_filter: None,
             season_filter: None,
             search: String::new(),
@@ -292,6 +311,12 @@ impl SequenceFxApp {
             trash_selection: HashSet::new(),
             confirm_purge: None,
             last_frame_time: Instant::now(),
+            view_transition: None,
+            settings_usage: None,
+            settings_usage_failed: false,
+            animate_launching: false,
+            animate_path_checked: false,
+            detected_animate_path: None,
         };
         let initial = settings.library.take().or_else(default_library_path);
         if let Some(path) = initial {
@@ -305,35 +330,8 @@ impl SequenceFxApp {
     fn open_library(&mut self, path: PathBuf, notify: bool) -> Result<(), String> {
         let library = Library::open(&path).map_err(|error| error.to_string())?;
         let _ = library.queue_modified_variant_previews();
-        let effects = library.list_active().map_err(|error| error.to_string())?;
-        let trash = library.list_trash().map_err(|error| error.to_string())?;
-        let fla_projects = library
-            .list_fla_projects()
-            .map_err(|error| error.to_string())?;
-        let trashed_fla_projects = library
-            .list_trashed_fla_projects()
-            .map_err(|error| error.to_string())?;
-        let expression_packs = library
-            .list_expression_packs()
-            .map_err(|error| error.to_string())?;
-        let trashed_expression_packs = library
-            .list_trashed_expression_packs()
-            .map_err(|error| error.to_string())?;
-        let character_templates = library
-            .list_character_templates()
-            .map_err(|error| error.to_string())?;
-        let character_variants = library
-            .list_character_variants()
-            .map_err(|error| error.to_string())?;
-        let trashed_character_variants = library
-            .list_trashed_character_variants()
-            .map_err(|error| error.to_string())?;
-        let backgrounds = library
-            .list_backgrounds()
-            .map_err(|error| error.to_string())?;
-        let trashed_backgrounds = library
-            .list_trashed_backgrounds()
-            .map_err(|error| error.to_string())?;
+        let _ = library.reconcile_auto_oriented_variants();
+        let snapshot = library.snapshot().map_err(|error| error.to_string())?;
         *self
             .root_shared
             .write()
@@ -341,26 +339,28 @@ impl SequenceFxApp {
         self.settings.library = Some(library.root().to_path_buf());
         self.settings.save();
         self.library = Some(library);
-        self.effects = effects;
-        self.trash = trash;
-        self.fla_projects = fla_projects;
-        self.trashed_fla_projects = trashed_fla_projects;
-        self.expression_packs = expression_packs;
-        self.trashed_expression_packs = trashed_expression_packs;
-        self.character_templates = character_templates;
-        self.character_variants = character_variants;
-        self.trashed_character_variants = trashed_character_variants;
+        self.effects = snapshot.effects;
+        self.trash = snapshot.trash;
+        self.fla_projects = snapshot.fla_projects;
+        self.trashed_fla_projects = snapshot.trashed_fla_projects;
+        self.expression_packs = snapshot.expression_packs;
+        self.trashed_expression_packs = snapshot.trashed_expression_packs;
+        self.character_templates = snapshot.character_templates;
+        self.character_variants = snapshot.character_variants;
+        self.trashed_character_variants = snapshot.trashed_character_variants;
         self.expression_preview_paths.clear();
         self.variant_preview_paths.clear();
-        self.variant_display_frames.clear();
-        self.backgrounds = backgrounds;
-        self.trashed_backgrounds = trashed_backgrounds;
+        self.backgrounds = snapshot.backgrounds;
+        self.trashed_backgrounds = snapshot.trashed_backgrounds;
         self.view = MainView::Library;
         self.category_filter = Some(AssetCategory::Effect);
         self.character_filter = None;
         self.selected_character = None;
         self.expanded_character = None;
         self.reveal_character_actions = false;
+        self.variant_selection.clear();
+        self.variant_select_anchor = None;
+        self.variant_selection_mode = false;
         self.background_filter = None;
         self.season_filter = None;
         self.favorites_only = false;
@@ -371,7 +371,9 @@ impl SequenceFxApp {
         self.editing_background = None;
         self.pending_background_import = None;
         self.preview = None;
-        self.character_animation_origin = Instant::now();
+        self.view_transition = None;
+        self.settings_usage = None;
+        self.settings_usage_failed = false;
         self.thumbnails.clear();
         self.thumbnail_requested.clear();
         if notify {
@@ -392,47 +394,9 @@ impl SequenceFxApp {
         let Some(library) = self.library.clone() else {
             return;
         };
-        let result = (|| -> std::result::Result<_, String> {
-            Ok((
-                library.list_active().map_err(|e| e.to_string())?,
-                library.list_trash().map_err(|e| e.to_string())?,
-                library.list_fla_projects().map_err(|e| e.to_string())?,
-                library
-                    .list_trashed_fla_projects()
-                    .map_err(|e| e.to_string())?,
-                library.list_backgrounds().map_err(|e| e.to_string())?,
-                library
-                    .list_trashed_backgrounds()
-                    .map_err(|e| e.to_string())?,
-                library.list_expression_packs().map_err(|e| e.to_string())?,
-                library
-                    .list_trashed_expression_packs()
-                    .map_err(|e| e.to_string())?,
-                library
-                    .list_character_templates()
-                    .map_err(|e| e.to_string())?,
-                library
-                    .list_character_variants()
-                    .map_err(|e| e.to_string())?,
-                library
-                    .list_trashed_character_variants()
-                    .map_err(|e| e.to_string())?,
-            ))
-        })();
+        let result = library.snapshot().map_err(|error| error.to_string());
         match result {
-            Ok((
-                effects,
-                trash,
-                fla_projects,
-                trashed_fla_projects,
-                backgrounds,
-                trashed_backgrounds,
-                expression_packs,
-                trashed_expression_packs,
-                character_templates,
-                character_variants,
-                trashed_character_variants,
-            )) => {
+            Ok(snapshot) => {
                 let previous_variants = self
                     .character_variants
                     .iter()
@@ -447,17 +411,17 @@ impl SequenceFxApp {
                         )
                     })
                     .collect::<std::collections::HashMap<_, _>>();
-                self.effects = effects;
-                self.trash = trash;
-                self.fla_projects = fla_projects;
-                self.trashed_fla_projects = trashed_fla_projects;
-                self.backgrounds = backgrounds;
-                self.trashed_backgrounds = trashed_backgrounds;
-                self.expression_packs = expression_packs;
-                self.trashed_expression_packs = trashed_expression_packs;
-                self.character_templates = character_templates;
-                self.character_variants = character_variants;
-                self.trashed_character_variants = trashed_character_variants;
+                self.effects = snapshot.effects;
+                self.trash = snapshot.trash;
+                self.fla_projects = snapshot.fla_projects;
+                self.trashed_fla_projects = snapshot.trashed_fla_projects;
+                self.backgrounds = snapshot.backgrounds;
+                self.trashed_backgrounds = snapshot.trashed_backgrounds;
+                self.expression_packs = snapshot.expression_packs;
+                self.trashed_expression_packs = snapshot.trashed_expression_packs;
+                self.character_templates = snapshot.character_templates;
+                self.character_variants = snapshot.character_variants;
+                self.trashed_character_variants = snapshot.trashed_character_variants;
                 let changed_variants = self
                     .character_variants
                     .iter()
@@ -472,7 +436,6 @@ impl SequenceFxApp {
                     .collect::<Vec<_>>();
                 for variant_id in changed_variants {
                     self.variant_preview_paths.remove(&variant_id);
-                    self.variant_display_frames.remove(&variant_id);
                     let base = variant_texture_key(variant_id, 0);
                     self.thumbnails
                         .retain(|key, _| !(*key >= base && *key < base.saturating_add(1_000)));
@@ -527,8 +490,20 @@ impl SequenceFxApp {
                     .collect::<HashSet<_>>();
                 self.variant_preview_paths
                     .retain(|id, _| variant_ids.contains(id));
-                self.variant_display_frames
-                    .retain(|id, _| variant_ids.contains(id));
+                let all_variant_ids = self
+                    .character_variants
+                    .iter()
+                    .chain(self.trashed_character_variants.iter())
+                    .map(|variant| variant.id)
+                    .collect::<HashSet<_>>();
+                self.variant_selection
+                    .retain(|id| all_variant_ids.contains(id));
+                if self
+                    .variant_select_anchor
+                    .is_some_and(|id| !all_variant_ids.contains(&id))
+                {
+                    self.variant_select_anchor = None;
+                }
                 self.thumbnails.retain(|id, _| valid_ids.contains(id));
                 self.thumbnail_requested.retain(|id| valid_ids.contains(id));
                 if let Some(detail) = &self.detail_effect {
@@ -548,10 +523,12 @@ impl SequenceFxApp {
     }
 
     fn notify(&mut self, message: impl Into<String>, error: bool) {
+        let now = Instant::now();
         self.toast = Some(Toast {
             message: message.into(),
             error,
-            expires: Instant::now() + Duration::from_secs(if error { 6 } else { 3 }),
+            created: now,
+            expires: now + Duration::from_secs(if error { 6 } else { 3 }),
         });
     }
 
@@ -692,8 +669,16 @@ impl SequenceFxApp {
                     if groups.is_empty() {
                         self.notify("没有找到支持的 PNG、JPEG 或 WebP 图片。", true);
                     } else {
+                        let default_fps = self.settings.default_import_fps;
                         self.review = Some(ReviewState {
-                            groups: groups.into_iter().map(ReviewGroup::new).collect(),
+                            groups: groups
+                                .into_iter()
+                                .map(|group| {
+                                    let mut review = ReviewGroup::new(group);
+                                    review.fps = default_fps;
+                                    review
+                                })
+                                .collect(),
                         });
                     }
                 }
@@ -717,8 +702,49 @@ impl SequenceFxApp {
                         Err(error) => self.notify(error, true),
                     }
                 }
+                AsyncEvent::AnimateLaunched(result) => {
+                    self.animate_launching = false;
+                    self.animate_path_checked = false;
+                    match result {
+                        Ok(LaunchOutcome::AlreadyRunning) => self.notify(
+                            "Adobe Animate 已在运行；若未看到 SequenceFX 面板，请在“窗口 > 扩展 > SequenceFX”中打开。",
+                            false,
+                        ),
+                        Ok(LaunchOutcome::Launched(path)) => match animate::panel_status() {
+                            animate::PanelStatus::Installed => self.notify(
+                                format!(
+                                    "已唤起 Adobe Animate（{}），面板连接后会自动开始处理任务。",
+                                    path.display()
+                                ),
+                                false,
+                            ),
+                            animate::PanelStatus::Outdated => self.notify(
+                                "已唤起 Adobe Animate，但本机 SequenceFX 面板版本较旧。请重新运行 AnimatePanel\\install-panel-dev.ps1 更新面板。",
+                                true,
+                            ),
+                            animate::PanelStatus::Missing => self.notify(
+                                "已唤起 Adobe Animate，但未检测到 SequenceFX 面板；请先运行 AnimatePanel\\install-panel-dev.ps1 安装面板。",
+                                true,
+                            ),
+                        },
+                        Err(error) => self.notify(error, true),
+                    }
+                }
             }
         }
+    }
+
+    fn request_animate_launch(&mut self) {
+        if self.animate_launching {
+            return;
+        }
+        self.animate_launching = true;
+        let configured = self.settings.animate_path.clone();
+        let sender = self.events_tx.clone();
+        thread::spawn(move || {
+            let result = animate::launch(configured.as_deref());
+            let _ = sender.send(AsyncEvent::AnimateLaunched(result));
+        });
     }
 
     fn submit_import(&mut self) {
@@ -784,10 +810,15 @@ impl SequenceFxApp {
         match library.frame_paths(id) {
             Ok(paths) => {
                 let generation = self.preview_decoder.reset();
-                self.preview = Some(PreviewSession::new(generation, paths, effect.fps));
+                let mut preview = PreviewSession::new(generation, paths, effect.fps);
+                preview.looping = self.settings.default_loop;
+                preview.playing = self.settings.auto_play_preview;
+                preview.stage_background = self.settings.default_stage_background;
+                self.preview = Some(preview);
                 self.detail_form = Some(DetailForm::from_effect(&effect));
                 self.detail_effect = Some(effect);
                 self.view = MainView::Detail;
+                self.start_view_transition(1.0);
                 self.request_preview_window(ctx);
             }
             Err(error) => self.notify(error.to_string(), true),
@@ -866,31 +897,29 @@ impl SequenceFxApp {
         }
     }
 
-    fn ensure_character_preview_paths(&mut self) {
+    /// Preview frame lists are loaded on first use so opening the character page never opens
+    /// one SQLite connection per catalog row.
+    fn load_expression_preview_paths(&mut self, item_id: i64) {
+        if self.expression_preview_paths.contains_key(&item_id) {
+            return;
+        }
         let Some(library) = self.library.clone() else {
             return;
         };
-        for item in self
-            .expression_packs
-            .iter()
-            .flat_map(|pack| pack.items.iter())
-        {
-            if item.preview_status == "ready"
-                && !self.expression_preview_paths.contains_key(&item.id)
-            {
-                if let Ok(paths) = library.expression_preview_paths(item.id) {
-                    self.expression_preview_paths.insert(item.id, paths);
-                }
-            }
+        if let Ok(paths) = library.expression_preview_paths(item_id) {
+            self.expression_preview_paths.insert(item_id, paths);
         }
-        for variant in &self.character_variants {
-            if variant.preview_status == "ready"
-                && !self.variant_preview_paths.contains_key(&variant.id)
-            {
-                if let Ok(paths) = library.variant_preview_paths(variant.id) {
-                    self.variant_preview_paths.insert(variant.id, paths);
-                }
-            }
+    }
+
+    fn load_variant_preview_paths(&mut self, variant_id: i64) {
+        if self.variant_preview_paths.contains_key(&variant_id) {
+            return;
+        }
+        let Some(library) = self.library.clone() else {
+            return;
+        };
+        if let Ok(paths) = library.variant_preview_paths(variant_id) {
+            self.variant_preview_paths.insert(variant_id, paths);
         }
     }
 
@@ -901,17 +930,6 @@ impl SequenceFxApp {
         self.thumbnail_loader.request(key, path);
     }
 
-    fn animated_frame_index(&self, count: usize, fps: f32, dynamic: bool) -> usize {
-        if count <= 1 || !dynamic {
-            return 0;
-        }
-        let elapsed = self
-            .last_frame_time
-            .saturating_duration_since(self.character_animation_origin)
-            .as_secs_f64();
-        ((elapsed * f64::from(fps.max(1.0))) as usize) % count
-    }
-
     fn ready_expression_thumbnail(
         &mut self,
         item: &sequencefx_core::ExpressionItem,
@@ -919,70 +937,37 @@ impl SequenceFxApp {
         if item.preview_status != "ready" {
             return None;
         }
-        let paths = self.expression_preview_paths.get(&item.id)?.clone();
-        if paths.is_empty() {
-            return None;
-        }
-        let current = self.animated_frame_index(
-            paths.len(),
-            item.preview_fps,
-            item.subtype == "dynamic_action",
-        );
-        for offset in 0..paths.len().min(3) {
-            let frame = (current + offset) % paths.len();
-            self.request_character_texture(
-                expression_texture_key(item.id, frame),
-                paths[frame].clone(),
-            );
-        }
-        self.thumbnails
-            .get(&expression_texture_key(item.id, current))
-            .cloned()
+        self.load_expression_preview_paths(item.id);
+        let paths = self.expression_preview_paths.remove(&item.id)?;
+        let thumbnail = if let Some(first) = paths.first() {
+            let key = expression_texture_key(item.id, 0);
+            self.request_character_texture(key, first.clone());
+            self.thumbnails.get(&key).cloned()
+        } else {
+            None
+        };
+        self.expression_preview_paths.insert(item.id, paths);
+        thumbnail
     }
 
-    fn ready_variant_thumbnail(
-        &mut self,
-        variant: &CharacterVariant,
-    ) -> (Option<TextureHandle>, usize) {
+    /// Cards always show the first frame; playback only happens in the detail preview.
+    fn ready_variant_thumbnail(&mut self, variant: &CharacterVariant) -> Option<TextureHandle> {
         if variant.preview_status != "ready" {
-            return (None, 0);
+            return None;
         }
-        let Some(paths) = self.variant_preview_paths.get(&variant.id).cloned() else {
-            return (None, 0);
+        self.load_variant_preview_paths(variant.id);
+        let Some(paths) = self.variant_preview_paths.remove(&variant.id) else {
+            return None;
         };
-        if paths.is_empty() {
-            return (None, 0);
-        }
-        let current = self.animated_frame_index(
-            paths.len(),
-            variant.preview_fps,
-            variant.subtype == "dynamic_action",
-        );
-        for offset in 0..paths.len().min(4) {
-            let frame = (current + offset) % paths.len();
-            self.request_character_texture(
-                variant_texture_key(variant.id, frame),
-                paths[frame].clone(),
-            );
-        }
-        if let Some(texture) = self
-            .thumbnails
-            .get(&variant_texture_key(variant.id, current))
-            .cloned()
-        {
-            self.variant_display_frames.insert(variant.id, current);
-            return (Some(texture), current);
-        }
-        if let Some(previous) = self.variant_display_frames.get(&variant.id).copied() {
-            if let Some(texture) = self
-                .thumbnails
-                .get(&variant_texture_key(variant.id, previous))
-                .cloned()
-            {
-                return (Some(texture), previous);
-            }
-        }
-        (None, current)
+        let thumbnail = if let Some(first) = paths.first() {
+            let key = variant_texture_key(variant.id, 0);
+            self.request_character_texture(key, first.clone());
+            self.thumbnails.get(&key).cloned()
+        } else {
+            None
+        };
+        self.variant_preview_paths.insert(variant.id, paths);
+        thumbnail
     }
 
     fn save_detail(&mut self) {
@@ -1073,54 +1058,39 @@ impl SequenceFxApp {
         }
     }
 
-    fn filtered_effects(&self) -> Vec<Effect> {
-        let query = self.search.trim().to_lowercase();
-        self.effects
-            .iter()
-            .filter(|effect| !self.favorites_only || effect.favorite)
-            .filter(|effect| {
-                self.category_filter
-                    .is_none_or(|category| effect.category == category)
-            })
-            .filter(|effect| {
-                effect.category != AssetCategory::Character
-                    || self
-                        .character_filter
-                        .as_ref()
-                        .is_none_or(|subtype| effect.subtype.as_ref() == Some(subtype))
-            })
-            .filter(|effect| {
-                effect.category != AssetCategory::Background
-                    || self
-                        .background_filter
-                        .as_ref()
-                        .is_none_or(|subtype| effect.subtype.as_ref() == Some(subtype))
-            })
-            .filter(|effect| {
-                self.season_filter.as_ref().is_none_or(|season| {
-                    effect.category != AssetCategory::Background
-                        || self.background_filter.as_deref() != Some("season")
-                        || effect.group_name == *season
-                })
-            })
-            .filter(|effect| {
-                self.active_tag
+    fn effect_matches(&self, effect: &Effect, query: &str) -> bool {
+        (!self.favorites_only || effect.favorite)
+            && self
+                .category_filter
+                .is_none_or(|category| effect.category == category)
+            && (effect.category != AssetCategory::Character
+                || self
+                    .character_filter
                     .as_ref()
-                    .is_none_or(|tag| effect.tags.iter().any(|item| item == tag))
+                    .is_none_or(|subtype| effect.subtype.as_ref() == Some(subtype)))
+            && (effect.category != AssetCategory::Background
+                || self
+                    .background_filter
+                    .as_ref()
+                    .is_none_or(|subtype| effect.subtype.as_ref() == Some(subtype)))
+            && self.season_filter.as_ref().is_none_or(|season| {
+                effect.category != AssetCategory::Background
+                    || self.background_filter.as_deref() != Some("season")
+                    || effect.group_name == *season
             })
-            .filter(|effect| {
-                query.is_empty()
-                    || effect.name.to_lowercase().contains(&query)
-                    || effect
-                        .tags
-                        .iter()
-                        .any(|tag| tag.to_lowercase().contains(&query))
-                    || effect.notes.to_lowercase().contains(&query)
-                    || effect.group_name.to_lowercase().contains(&query)
-                    || category_label(effect.category).contains(&query)
-            })
-            .cloned()
-            .collect()
+            && self
+                .active_tag
+                .as_ref()
+                .is_none_or(|tag| effect.tags.iter().any(|item| item == tag))
+            && (query.is_empty()
+                || effect.name.to_lowercase().contains(query)
+                || effect
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(query))
+                || effect.notes.to_lowercase().contains(query)
+                || effect.group_name.to_lowercase().contains(query)
+                || category_label(effect.category).contains(query))
     }
 
     fn all_tags(&self) -> Vec<(String, usize)> {
@@ -1162,54 +1132,46 @@ impl SequenceFxApp {
             .sum()
     }
 
-    fn filtered_character_variants(&self) -> Vec<CharacterVariant> {
+    fn character_variant_matches(&self, variant: &CharacterVariant, query: &str) -> bool {
+        self.character_filter
+            .as_ref()
+            .is_none_or(|subtype| variant.subtype == *subtype)
+            && (query.is_empty()
+                || variant.name.to_lowercase().contains(query)
+                || variant.character_name.to_lowercase().contains(query)
+                || variant.action_name.to_lowercase().contains(query)
+                || variant.expression_name.to_lowercase().contains(query))
+    }
+
+    fn filtered_character_variant_count(&self) -> usize {
         let query = self.search.trim().to_lowercase();
         self.character_variants
             .iter()
-            .filter(|variant| {
-                self.character_filter
-                    .as_ref()
-                    .is_none_or(|subtype| variant.subtype == *subtype)
-            })
-            .filter(|variant| {
-                query.is_empty()
-                    || variant.name.to_lowercase().contains(&query)
-                    || variant.character_name.to_lowercase().contains(&query)
-                    || variant.action_name.to_lowercase().contains(&query)
-                    || variant.expression_name.to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect()
+            .filter(|variant| self.character_variant_matches(variant, &query))
+            .count()
     }
 
-    fn filtered_backgrounds(&self) -> Vec<BackgroundAsset> {
-        let query = self.search.trim().to_lowercase();
-        self.backgrounds
-            .iter()
-            .filter(|asset| !self.favorites_only || asset.favorite)
-            .filter(|asset| {
-                self.background_filter
-                    .as_ref()
-                    .is_none_or(|subtype| asset.subtype == *subtype)
+    fn background_matches(&self, asset: &BackgroundAsset, query: &str) -> bool {
+        (!self.favorites_only || asset.favorite)
+            && self
+                .background_filter
+                .as_ref()
+                .is_none_or(|subtype| asset.subtype == *subtype)
+            && self.season_filter.as_ref().is_none_or(|season| {
+                self.background_filter.as_deref() != Some("season") || asset.group_name == *season
             })
-            .filter(|asset| {
-                self.season_filter.as_ref().is_none_or(|season| {
-                    self.background_filter.as_deref() != Some("season")
-                        || asset.group_name == *season
-                })
-            })
-            .filter(|asset| {
-                query.is_empty()
-                    || asset.name.to_lowercase().contains(&query)
-                    || asset.group_name.to_lowercase().contains(&query)
-                    || asset.notes.to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect()
+            && (query.is_empty()
+                || asset.name.to_lowercase().contains(query)
+                || asset.group_name.to_lowercase().contains(query)
+                || asset.notes.to_lowercase().contains(query))
     }
 
     fn filtered_background_count(&self) -> usize {
-        self.filtered_backgrounds().len()
+        let query = self.search.trim().to_lowercase();
+        self.backgrounds
+            .iter()
+            .filter(|asset| self.background_matches(asset, &query))
+            .count()
     }
 
     fn request_background_thumbnail(&mut self, asset: &BackgroundAsset) {
@@ -1229,20 +1191,16 @@ impl SequenceFxApp {
         classified_effects: Vec<Effect>,
     ) {
         let palette = self.palette;
-        let projects = self.fla_projects.clone();
-        let expression_packs = self.expression_packs.clone();
-        let templates = self.character_templates.clone();
-        let variants = self.filtered_character_variants();
+        let stage_background = self.settings.default_stage_background;
         let expression_mode = self.view == MainView::Expressions;
         let character_page = self.character_section;
-        self.ensure_character_preview_paths();
-        let has_actions = projects.iter().any(|project| {
+        let has_actions = self.fla_projects.iter().any(|project| {
             project
                 .actions
                 .iter()
                 .any(|action| self.action_matches(project, action))
         });
-        if expression_mode && expression_packs.is_empty() {
+        if expression_mode && self.expression_packs.is_empty() {
             ui.add_space(SPACE_2XL * 2.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -1265,8 +1223,10 @@ impl SequenceFxApp {
             return;
         }
         if !expression_mode
-            && ((character_page == CharacterSection::Products && variants.is_empty())
-                || (character_page == CharacterSection::Templates && templates.is_empty())
+            && ((character_page == CharacterSection::Products
+                && self.filtered_character_variant_count() == 0)
+                || (character_page == CharacterSection::Templates
+                    && self.character_templates.is_empty())
                 || (character_page == CharacterSection::Sources
                     && !has_actions
                     && classified_effects.is_empty()))
@@ -1309,6 +1269,18 @@ impl SequenceFxApp {
             return;
         }
 
+        // Move catalog rows out for the duration of rendering so the 30 fps animation
+        // repaint can borrow them without cloning every model object each frame.
+        let projects = std::mem::take(&mut self.fla_projects);
+        let expression_packs = std::mem::take(&mut self.expression_packs);
+        let templates = std::mem::take(&mut self.character_templates);
+        let all_variants = std::mem::take(&mut self.character_variants);
+        let query = self.search.trim().to_lowercase();
+        let variants = all_variants
+            .iter()
+            .filter(|variant| self.character_variant_matches(variant, &query))
+            .collect::<Vec<_>>();
+
         let mut open_project: Option<PathBuf> = None;
         let mut trash_project: Option<i64> = None;
         let mut open_expression_pack: Option<PathBuf> = None;
@@ -1318,8 +1290,9 @@ impl SequenceFxApp {
         let mut compose_template: Option<(i64, i64)> = None;
         let mut discover_templates: Option<i64> = None;
         let mut trash_variant: Option<i64> = None;
+        let mut batch_trash_variants: Vec<i64> = Vec::new();
         let mut rename_template: Option<(i64, String)> = None;
-        let mut toggle_template_mirror: Option<(i64, bool)> = None;
+        let mut cycle_template_orientation: Option<(i64, bool, bool)> = None;
         let expanded_for_pin = expression_packs
             .iter()
             .filter(|pack| self.expanded_expression_packs.contains(&pack.id))
@@ -1398,95 +1371,100 @@ impl SequenceFxApp {
                     if actions.is_empty() {
                         continue;
                     }
-                    glass_frame(palette, 20, Margin::same(18), GlassKind::Card)
+                    Frame::new()
+                        .fill(palette.raised)
+                        .corner_radius(16)
+                        .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&project.character_name)
-                                            .font(FontId::new(19.0, FontKind::Strong.family())),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&project.character_name)
+                                                .font(FontId::new(15.0, FontKind::Strong.family()))
+                                                .color(palette.text),
+                                        );
+                                        ui.add_space(SPACE_XS);
+                                        for action in actions.iter().take(5) {
+                                            let label = format!(
+                                                "{} · {} 帧",
+                                                action.action_name, action.frame_count
+                                            );
+                                            let response = ui.add(
+                                                egui::Button::new(
+                                                    RichText::new(label)
+                                                        .color(palette.muted)
+                                                        .size(11.0),
+                                                )
+                                                .frame(false),
+                                            );
+                                            if response
+                                                .on_hover_text(format!(
+                                                    "符号：{}\n单击复制符号名",
+                                                    action.symbol_name
+                                                ))
+                                                .clicked()
+                                            {
+                                                ctx.copy_text(action.symbol_name.clone());
+                                            }
+                                        }
+                                        if actions.len() > 5 {
+                                            ui.label(
+                                                RichText::new(format!("+{}", actions.len() - 5))
+                                                    .color(palette.faint)
+                                                    .size(11.0),
+                                            );
+                                        }
+                                    });
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} · {} 个动作 · {}",
+                                            "{} · {}",
                                             project.name,
-                                            actions.len(),
                                             project
                                                 .path
                                                 .file_name()
                                                 .and_then(|name| name.to_str())
                                                 .unwrap_or("FLA")
                                         ))
-                                        .color(palette.muted)
-                                        .size(12.0),
-                                    );
+                                        .color(palette.faint)
+                                        .size(11.0),
+                                    )
+                                    .on_hover_text(project.path.display().to_string());
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.add(ButtonStyle::danger("移到回收站", palette)).clicked()
-                                    {
-                                        trash_project = Some(project.id);
-                                    }
-                                    if ui
-                                        .add(ButtonStyle::secondary("打开 FLA", palette))
+                                    ui.menu_button("更多", |ui| {
+                                        if ui.button("打开 FLA").clicked() {
+                                            open_project = Some(project.path.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("移到回收站").clicked() {
+                                            trash_project = Some(project.id);
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    if expression_packs.is_empty() {
+                                        ui.add_enabled(false, ButtonStyle::secondary("发现母版", palette))
+                                            .on_disabled_hover_text("先添加至少一个表情包");
+                                    } else if ui
+                                        .add(ButtonStyle::primary("发现母版", palette))
+                                        .on_hover_text("查找动作内的表情占位并建立合成母版")
                                         .clicked()
-                                    {
-                                        open_project = Some(project.path.clone());
-                                    }
-                                    if !expression_packs.is_empty()
-                                        && ui
-                                            .add(ButtonStyle::secondary("发现合成母版", palette))
-                                            .on_hover_text(
-                                                "查找动作内嵌的图形占位元件，并记录关键帧与遮挡层数",
-                                            )
-                                            .clicked()
                                     {
                                         discover_templates = Some(project.id);
                                     }
                                 });
                             });
-                            ui.add_space(SPACE_XS);
-                            ui.label(
-                                RichText::new(project.path.display().to_string())
-                                    .color(palette.faint)
-                                    .size(11.0),
-                            );
-                            ui.add_space(SPACE_M);
-                            let available = ui.available_width();
-                            let gap = 12.0;
-                            let (columns, card_width) = responsive_grid(available, 220.0, gap);
-                            for row in actions.chunks(columns) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for action in row {
-                                        if fla_action_card(ui, action, palette, card_width)
-                                            .clicked()
-                                        {
-                                            ctx.copy_text(action.symbol_name.clone());
-                                        }
-                                    }
-                                });
-                                ui.add_space(gap);
-                            }
                         });
-                    ui.add_space(SPACE_M);
+                    ui.add_space(SPACE_S);
                 }
                 }
                 if character_page == CharacterSection::Templates && !templates.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("角色合成母版")
-                                .font(FontId::new(18.0, FontKind::Strong.family())),
-                        );
-                        ui.label(
-                            RichText::new("所有母版统一在这里管理")
-                                .color(palette.muted)
-                                .size(12.0),
-                        );
-                    });
-                    ui.add_space(SPACE_S);
                     for template in &templates {
-                        glass_frame(palette, 20, Margin::same(16), GlassKind::Card)
+                        Frame::new()
+                            .fill(palette.raised)
+                            .corner_radius(16)
+                            .inner_margin(Margin::symmetric(14, 9))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1494,31 +1472,31 @@ impl SequenceFxApp {
                                         ui.label(
                                             RichText::new(&template.name)
                                                 .font(FontId::new(15.0, FontKind::Strong.family())),
-                                        );
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} 帧 · {} 个关键帧\n动作符号：{}\n占位：{}",
+                                            template.frame_count,
+                                            template.keyframes.len(),
+                                            template.action_symbol,
+                                            template.placeholder_symbol
+                                        ));
                                         ui.label(
                                             RichText::new(format!(
-                                                "{} 帧 · {} 个关键帧 · 母版 {}",
-                                                template.frame_count,
-                                                template.keyframes.len(),
-                                                template.action_symbol
+                                                "{} 帧 · {} 关键帧 · 占位 {}",
+                                                template.frame_count, template.keyframes.len(), template.placeholder_symbol
                                             ))
-                                            .color(palette.muted)
-                                            .size(12.0),
+                                            .color(palette.faint)
+                                            .size(11.0),
                                         );
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if !expression_packs.is_empty()
-                                            && ui
-                                                .add(ButtonStyle::primary("生成推荐成品", palette))
-                                                .clicked()
-                                        {
-                                            let chosen = self
-                                                .variant_pack_choices
-                                                .get(&template.id)
-                                                .copied()
-                                                .unwrap_or(expression_packs[0].id);
-                                            compose_template = Some((template.id, chosen));
-                                        }
+                                        ui.menu_button("更多", |ui| {
+                                            if ui.button("重命名").clicked() {
+                                                rename_template =
+                                                    Some((template.id, template.name.clone()));
+                                                ui.close_menu();
+                                            }
+                                        });
                                         if !expression_packs.is_empty() {
                                             let chosen = self
                                                 .variant_pack_choices
@@ -1546,46 +1524,53 @@ impl SequenceFxApp {
                                             self.variant_pack_choices
                                                 .insert(template.id, selected);
                                         }
+                                        let orientation_label = if template.auto_orient_expressions {
+                                            "朝向 · 自动"
+                                        } else if template.mirror_expression {
+                                            "朝向 · 翻转"
+                                        } else {
+                                            "朝向 · 正向"
+                                        };
                                         if ui
-                                            .add(ButtonStyle::secondary("重命名", palette))
-                                            .on_hover_text("同步更新由该母版生成的成品卡片名称")
-                                            .clicked()
-                                        {
-                                            rename_template =
-                                                Some((template.id, template.name.clone()));
-                                        }
-                                        if ui
-                                            .add(ButtonStyle::secondary(
-                                                if template.mirror_expression {
-                                                    "表情朝向：水平翻转"
-                                                } else {
-                                                    "表情朝向：正向"
-                                                },
-                                                palette,
-                                            ))
+                                            .add(ButtonStyle::secondary(orientation_label, palette))
                                             .on_hover_text(
-                                                "角色与表情朝向相反时开启；之后批量生成会自动镜像表情",
+                                                "自动：对比占位图与表情预览，明显反向时先水平翻转\n正向：强制不翻转\n翻转：强制水平翻转\n切换后会重新合成该母版的现有成品",
                                             )
                                             .clicked()
                                         {
-                                            toggle_template_mirror =
-                                                Some((template.id, !template.mirror_expression));
+                                            let next = if template.auto_orient_expressions {
+                                                (false, false)
+                                            } else if template.mirror_expression {
+                                                (true, false)
+                                            } else {
+                                                (false, true)
+                                            };
+                                            cycle_template_orientation =
+                                                Some((template.id, next.0, next.1));
+                                        }
+                                        if expression_packs.is_empty() {
+                                            ui.add_enabled(
+                                                false,
+                                                ButtonStyle::primary("生成", palette),
+                                            );
+                                        } else if ui
+                                            .add(ButtonStyle::primary("生成", palette))
+                                            .on_hover_text("用所选表情包重新生成并同步成品角色")
+                                            .clicked()
+                                        {
+                                            let chosen = self
+                                                .variant_pack_choices
+                                                .get(&template.id)
+                                                .copied()
+                                                .unwrap_or(expression_packs[0].id);
+                                            compose_template = Some((template.id, chosen));
                                         }
                                     });
                                 });
-                                ui.add_space(SPACE_XS);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "占位表情：{} · 已保存每关键帧矩阵与遮挡层数",
-                                        template.placeholder_symbol
-                                    ))
-                                    .color(palette.faint)
-                                    .size(11.0),
-                                );
                             });
                         ui.add_space(SPACE_S);
                     }
-                    ui.add_space(SPACE_M);
+                    ui.add_space(SPACE_S);
                 }
                 if character_page == CharacterSection::Products && !variants.is_empty() {
                     self.render_character_gallery(
@@ -1594,6 +1579,7 @@ impl SequenceFxApp {
                         &variants,
                         palette,
                         &mut trash_variant,
+                        &mut batch_trash_variants,
                     );
                 }
                 }
@@ -1714,6 +1700,7 @@ impl SequenceFxApp {
                                                     thumbnail.as_ref(),
                                                     palette,
                                                     card_width,
+                                                    stage_background,
                                                 )
                                                 .clicked()
                                                 {
@@ -1742,7 +1729,16 @@ impl SequenceFxApp {
                         ui.horizontal(|ui| {
                             for effect in row {
                                 let thumbnail = self.thumbnails.get(&effect.id);
-                                if effect_card(ui, effect, thumbnail, palette, 220.0).clicked() {
+                                if effect_card(
+                                    ui,
+                                    effect,
+                                    thumbnail,
+                                    palette,
+                                    220.0,
+                                    stage_background,
+                                )
+                                .clicked()
+                                {
                                     self.open_detail(effect.id, ctx);
                                 }
                             }
@@ -1751,6 +1747,10 @@ impl SequenceFxApp {
                     }
                 }
             });
+        self.fla_projects = projects;
+        self.expression_packs = expression_packs;
+        self.character_templates = templates;
+        self.character_variants = all_variants;
         if let Some(path) = open_project {
             match std::process::Command::new("explorer").arg(&path).spawn() {
                 Ok(_) => self.notify("已请求系统打开 FLA 工程。", false),
@@ -1793,12 +1793,20 @@ impl SequenceFxApp {
                     Ok(0) => self.notify("这个表情包没有待生成的真实预览。", false),
                     Ok(count) => {
                         self.refresh();
+                        let auto_launch = self.settings.auto_launch_animate;
                         self.notify(
-                            format!(
-                                "已加入 {count} 个预览任务；请保持 Animate 的 SequenceFX 面板打开。"
-                            ),
+                            if auto_launch {
+                                format!("已加入 {count} 个预览任务，正在唤起 Adobe Animate…")
+                            } else {
+                                format!(
+                                    "已加入 {count} 个预览任务；请保持 Animate 的 SequenceFX 面板打开。"
+                                )
+                            },
                             false,
                         );
+                        if auto_launch {
+                            self.request_animate_launch();
+                        }
                     }
                     Err(error) => self.notify(error.to_string(), true),
                 }
@@ -1810,12 +1818,20 @@ impl SequenceFxApp {
                     Ok(0) => self.notify("这个表情包没有新的推荐表情可生成。", false),
                     Ok(count) => {
                         self.refresh();
+                        let auto_launch = self.settings.auto_launch_animate;
                         self.notify(
-                            format!(
-                                "已加入 {count} 个成品任务；Animate 面板会依次合成并导出预览。"
-                            ),
+                            if auto_launch {
+                                format!("已加入 {count} 个成品任务，正在唤起 Adobe Animate…")
+                            } else {
+                                format!(
+                                    "已加入 {count} 个成品任务；Animate 面板会依次合成并导出预览。"
+                                )
+                            },
                             false,
                         );
+                        if auto_launch {
+                            self.request_animate_launch();
+                        }
                     }
                     Err(error) => self.notify(error.to_string(), true),
                 }
@@ -1824,19 +1840,34 @@ impl SequenceFxApp {
         if let Some((template_id, name)) = rename_template {
             self.editing_character_template = Some((template_id, name));
         }
-        if let Some((template_id, mirror)) = toggle_template_mirror {
+        if let Some((template_id, auto_orient, mirror)) = cycle_template_orientation {
             if let Some(library) = self.library.clone() {
-                match library.set_character_template_mirror(template_id, mirror) {
-                    Ok(()) => {
+                let mode = if auto_orient {
+                    "自动识别"
+                } else if mirror {
+                    "水平翻转"
+                } else {
+                    "正向"
+                };
+                match library
+                    .set_character_template_orientation(template_id, auto_orient, mirror)
+                    .and_then(|()| library.rebuild_character_template_variants(template_id))
+                {
+                    Ok(count) => {
                         self.refresh();
                         self.notify(
-                            if mirror {
-                                "已设为水平翻转；下次“生成推荐成品”会镜像表情。"
+                            if count > 0 {
+                                format!(
+                                    "已切换为{mode}，正在重新合成 {count} 个现有成品以同步角色库。"
+                                )
                             } else {
-                                "已设为正向；下次“生成推荐成品”会按原方向合成。"
+                                format!("已切换为{mode}；之后生成的成品会使用该朝向。")
                             },
                             false,
                         );
+                        if count > 0 && self.settings.auto_launch_animate {
+                            self.request_animate_launch();
+                        }
                     }
                     Err(error) => self.notify(error.to_string(), true),
                 }
@@ -1874,11 +1905,34 @@ impl SequenceFxApp {
             }
         }
         if let Some(id) = trash_variant {
+            self.variant_selection.remove(&id);
+            if self.variant_select_anchor == Some(id) {
+                self.variant_select_anchor = None;
+            }
             if let Some(library) = self.library.clone() {
                 match library.move_character_variant_to_trash(id) {
                     Ok(()) => {
                         self.refresh();
                         self.notify("成品已移到回收站，源母版与表情包未改动。", false);
+                    }
+                    Err(error) => self.notify(error.to_string(), true),
+                }
+            }
+        }
+        if !batch_trash_variants.is_empty() {
+            let ids: Vec<i64> = batch_trash_variants.to_vec();
+            batch_trash_variants.clear();
+            if let Some(library) = self.library.clone() {
+                match library.move_character_variants_to_trash(&ids) {
+                    Ok(moved) => {
+                        self.variant_selection.clear();
+                        self.variant_select_anchor = None;
+                        self.variant_selection_mode = false;
+                        self.refresh();
+                        self.notify(
+                            format!("已将 {moved} 个成品动作移到回收站，源母版与表情包未改动。"),
+                            false,
+                        );
                     }
                     Err(error) => self.notify(error.to_string(), true),
                 }
@@ -1890,9 +1944,10 @@ impl SequenceFxApp {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &Context,
-        variants: &[CharacterVariant],
+        variants: &[&CharacterVariant],
         palette: Palette,
         trash_variant: &mut Option<i64>,
+        batch_trash_variants: &mut Vec<i64>,
     ) {
         let groups = group_variants_by_character(variants);
         if groups.is_empty() {
@@ -1920,21 +1975,6 @@ impl SequenceFxApp {
             .iter()
             .position(|group| group.name == selected_name)
             .unwrap_or(0);
-        let previews = groups
-            .iter()
-            .map(|group| {
-                let representative = group
-                    .variants
-                    .iter()
-                    .find(|variant| variant.preview_status == "ready")
-                    .unwrap_or(&group.variants[0]);
-                self.ready_variant_thumbnail(representative).0
-            })
-            .collect::<Vec<_>>();
-        if previews.iter().take(5).any(Option::is_none) {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
-
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("角色陈列廊")
@@ -1966,17 +2006,19 @@ impl SequenceFxApp {
             ui.allocate_exact_size(Vec2::new(width, stage_height), Sense::hover());
         let painter = ui.painter_at(stage_rect);
         let selected_tone = character_tone(&selected_name, palette);
+        let base_width = (width * 0.23).clamp(222.0, 268.0);
+        let base_height = (base_width * 1.24).clamp(272.0, 332.0);
         let glow_center = egui::pos2(
             stage_rect.center().x,
-            stage_rect.top() + stage_height * 0.54,
+            stage_rect.top() + stage_height * 0.52,
         );
         paint_soft_glow(
             &painter,
             glow_center,
-            stage_height * 0.86,
-            selected_tone.glow,
+            stage_height * 0.78,
+            selected_tone.glow.gamma_multiply(0.72),
         );
-        let floor_y = stage_rect.bottom() - 19.0;
+        let floor_y = stage_rect.bottom() - 20.0;
         let floor_left = stage_rect.left() + width * 0.12;
         let floor_right = stage_rect.right() - width * 0.12;
         let arc = (0..=32)
@@ -1984,7 +2026,7 @@ impl SequenceFxApp {
                 let t = index as f32 / 32.0;
                 egui::pos2(
                     floor_left + (floor_right - floor_left) * t,
-                    floor_y - (std::f32::consts::PI * t).sin() * 13.0,
+                    floor_y - (std::f32::consts::PI * t).sin() * 12.0,
                 )
             })
             .collect::<Vec<_>>();
@@ -1996,7 +2038,7 @@ impl SequenceFxApp {
                     selected_tone.base.r(),
                     selected_tone.base.g(),
                     selected_tone.base.b(),
-                    46,
+                    34,
                 ),
             ),
         ));
@@ -2006,38 +2048,51 @@ impl SequenceFxApp {
             .collect::<Vec<_>>();
         painter.add(egui::Shape::line(
             reflection,
-            Stroke::new(1.0_f32, palette.glass_reflection.gamma_multiply(0.55)),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(
+                    selected_tone.base.r(),
+                    selected_tone.base.g(),
+                    selected_tone.base.b(),
+                    18,
+                ),
+            ),
         ));
+        let stage_center = egui::pos2(
+            stage_rect.center().x,
+            stage_rect.top() + stage_height * 0.47,
+        );
+        // Soft contact shadow grounds the focused card so it does not float against the glow.
+        paint_soft_glow(
+            &painter,
+            egui::pos2(stage_center.x, stage_center.y + base_height * 0.47),
+            base_width * 0.66,
+            palette.shadow.gamma_multiply(0.34),
+        );
 
         let target_position = selected_index as f32;
         let visual_position = ctx.animate_value_with_time(
             ui.id().with("character-gallery-position"),
             target_position,
-            0.42,
+            motion_time(ctx, 0.42),
         );
         if (visual_position - target_position).abs() > 0.002 {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        let base_width = (width * 0.22).clamp(220.0, 270.0);
-        let base_height = (base_width * 1.26).clamp(276.0, 338.0);
-        let spacing_factor = if groups.len() == 2 {
-            0.88
+        let spacing_factor = if groups.len() <= 2 {
+            1.08
         } else if groups.len() == 3 {
-            0.80
+            1.04
         } else {
-            0.69
+            1.01
         };
         let spacing = base_width * spacing_factor;
-        let stage_center = egui::pos2(
-            stage_rect.center().x,
-            stage_rect.top() + stage_height * 0.49,
-        );
 
         let mut visible = groups
             .iter()
             .enumerate()
             .map(|(index, _)| (index, index as f32 - visual_position))
-            .filter(|(_, offset)| offset.abs() < 2.38)
+            .filter(|(_, offset)| offset.abs() < 1.62)
             .collect::<Vec<_>>();
         visible.sort_by(|left, right| {
             right
@@ -2047,14 +2102,15 @@ impl SequenceFxApp {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        let mut missing_preview = false;
         for (index, offset) in visible {
             let distance = offset.abs();
-            let scale = 1.0 / (1.0 + distance * 0.24);
+            let scale = 1.0 / (1.0 + distance * 0.30);
             let card_width = base_width * scale;
             let card_height = base_height * scale;
             let card_center = egui::pos2(
                 stage_center.x + offset * spacing,
-                stage_center.y + distance * 5.0,
+                stage_center.y + distance * 13.0,
             );
             let rect =
                 egui::Rect::from_center_size(card_center, Vec2::new(card_width, card_height));
@@ -2066,13 +2122,29 @@ impl SequenceFxApp {
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let hovered = response.hovered();
+            let hover_amount = ui.ctx().animate_bool_with_time(
+                ui.id().with(("character-stage-hover", index)),
+                hovered,
+                motion_time(ctx, 0.16),
+            );
             let is_center = distance < 0.24;
             let group = &groups[index];
             let tone = character_tone(&group.name, palette);
-            let opacity = (1.0 - distance * 0.16).clamp(0.58, 1.0);
+            let opacity = (1.0 - distance * 0.14).clamp(0.76, 1.0);
+            // Only visible gallery cards request preview textures.
+            let representative = group
+                .variants
+                .iter()
+                .find(|variant| variant.preview_status == "ready")
+                .copied()
+                .unwrap_or(group.variants[0]);
+            let preview_texture = self.ready_variant_thumbnail(representative);
+            if preview_texture.is_none() {
+                missing_preview = true;
+            }
 
             if is_center {
-                paint_character_surface(&painter, rect, 24.0, palette, tone, hovered, true);
+                paint_character_surface(&painter, rect, 24.0, palette, tone, hover_amount, true);
                 let preview = egui::Rect::from_min_size(
                     rect.min + Vec2::new(card_width * 0.055, card_height * 0.075),
                     Vec2::new(card_width * 0.89, card_height * 0.635),
@@ -2095,7 +2167,7 @@ impl SequenceFxApp {
                 paint_gallery_image(
                     &painter,
                     preview,
-                    previews[index].as_ref(),
+                    preview_texture.as_ref(),
                     &group.name,
                     tone.base,
                     false,
@@ -2131,18 +2203,19 @@ impl SequenceFxApp {
                 );
             } else {
                 let sign = offset.signum();
-                let tilt = card_height * 0.065 * distance.min(1.55);
+                let tilt = card_height * 0.045 * distance.min(1.35);
                 let body = perspective_points(rect, tilt, sign);
-                let shadow = body.map(|point| point + Vec2::new(0.0, 7.0));
-                paint_quad_fill(&painter, shadow, palette.shadow.gamma_multiply(0.62));
+                let far_shadow = body.map(|point| point + Vec2::new(0.0, 14.0));
+                let near_shadow = body.map(|point| point + Vec2::new(0.0, 7.0));
+                paint_quad_fill(&painter, far_shadow, palette.shadow.gamma_multiply(0.22));
+                paint_quad_fill(&painter, near_shadow, palette.shadow.gamma_multiply(0.34));
                 paint_quad_fill(
                     &painter,
                     body,
-                    if hovered {
-                        tone.surface_hover
-                    } else {
-                        tone.surface
-                    },
+                    with_opacity(
+                        tone.surface.lerp_to_gamma(tone.surface_hover, hover_amount),
+                        opacity,
+                    ),
                 );
                 paint_quad_outline(
                     &painter,
@@ -2153,15 +2226,8 @@ impl SequenceFxApp {
                             tone.base.r(),
                             tone.base.g(),
                             tone.base.b(),
-                            if hovered { 164 } else { 98 },
+                            ((88.0 + 62.0 * hover_amount) * opacity).round() as u8,
                         ),
-                    ),
-                );
-                painter.line_segment(
-                    [body[0], body[1]],
-                    Stroke::new(
-                        1.0_f32,
-                        with_opacity(palette.glass_highlight, opacity * 0.7),
                     ),
                 );
                 let preview = egui::Rect::from_min_size(
@@ -2190,7 +2256,7 @@ impl SequenceFxApp {
                 paint_gallery_image(
                     &painter,
                     preview,
-                    previews[index].as_ref(),
+                    preview_texture.as_ref(),
                     &group.name,
                     tone.base,
                     true,
@@ -2224,6 +2290,9 @@ impl SequenceFxApp {
                 ctx.request_repaint();
             }
         }
+        if missing_preview {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
 
         if groups.len() > 1 {
             for (direction, enabled) in [
@@ -2251,30 +2320,15 @@ impl SequenceFxApp {
                         egui::CursorIcon::Default
                     });
                 let fill = if !enabled {
-                    palette.raised.gamma_multiply(0.45)
+                    palette.panel
                 } else if response.hovered() {
                     palette.hover
                 } else {
-                    palette.shell_glass
+                    palette.raised
                 };
                 painter.circle_filled(center, 19.0, fill);
-                painter.circle_stroke(
-                    center,
-                    19.0,
-                    Stroke::new(
-                        1.0_f32,
-                        if enabled {
-                            palette.glass_border
-                        } else {
-                            palette.glass_border.gamma_multiply(0.4)
-                        },
-                    ),
-                );
-                let color = if enabled {
-                    palette.text
-                } else {
-                    palette.faint.gamma_multiply(0.55)
-                };
+                painter.circle_stroke(center, 19.0, Stroke::new(1.0_f32, palette.glass_border));
+                let color = if enabled { palette.text } else { palette.faint };
                 let reach = 5.0;
                 let tip_x = center.x + if direction < 0 { -reach } else { reach };
                 let joint_x = center.x + if direction < 0 { reach } else { -reach };
@@ -2315,6 +2369,46 @@ impl SequenceFxApp {
             return;
         };
         let actions = group.variants.clone();
+        let action_ids = actions
+            .iter()
+            .map(|variant| variant.id)
+            .collect::<HashSet<_>>();
+        self.variant_selection.retain(|id| action_ids.contains(id));
+        if self
+            .variant_select_anchor
+            .is_some_and(|id| !action_ids.contains(&id))
+        {
+            self.variant_select_anchor = None;
+        }
+        if actions.is_empty() {
+            self.variant_selection_mode = false;
+        }
+        let all_selected = !actions.is_empty()
+            && actions
+                .iter()
+                .all(|variant| self.variant_selection.contains(&variant.id));
+        let selected_count = actions
+            .iter()
+            .filter(|variant| self.variant_selection.contains(&variant.id))
+            .count();
+        let selecting = self.variant_selection_mode;
+        let keyboard_free = !ctx.wants_keyboard_input();
+        let (ctrl_held, shift_held, select_all_pressed, delete_pressed, escape_pressed) = ctx
+            .input(|input| {
+                (
+                    input.modifiers.command || input.modifiers.ctrl,
+                    input.modifiers.shift,
+                    keyboard_free && input.modifiers.command && input.key_pressed(egui::Key::A),
+                    keyboard_free && input.key_pressed(egui::Key::Delete),
+                    keyboard_free && input.key_pressed(egui::Key::Escape),
+                )
+            });
+        let mut toggle_selection_mode = false;
+        let mut select_all_action = false;
+        let mut clear_selection_action = false;
+        let mut delete_action = false;
+        let mut close_tray = false;
+
         let tone = character_tone(&group.name, palette);
         ui.add_space(SPACE_S);
         let tray = glass_frame(palette, 22, Margin::same(16), GlassKind::Card).show(ui, |ui| {
@@ -2332,21 +2426,68 @@ impl SequenceFxApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(ButtonStyle::secondary("收起", palette)).clicked() {
-                        self.expanded_character = None;
+                        close_tray = true;
+                    }
+                    if self.variant_selection_mode {
+                        if ui.add(ButtonStyle::secondary("完成", palette)).clicked() {
+                            toggle_selection_mode = true;
+                        }
+                        let delete_label = if selected_count > 0 {
+                            format!("移到回收站（{selected_count}）")
+                        } else {
+                            "移到回收站".to_string()
+                        };
+                        if ui
+                            .add_enabled(
+                                selected_count > 0,
+                                ButtonStyle::danger(&delete_label, palette),
+                            )
+                            .on_hover_text("移到回收站后可随时恢复；Delete 键同样有效")
+                            .clicked()
+                        {
+                            delete_action = true;
+                        }
+                        if ui
+                            .add(ButtonStyle::secondary(
+                                if all_selected { "取消全选" } else { "全选" },
+                                palette,
+                            ))
+                            .clicked()
+                        {
+                            if all_selected {
+                                clear_selection_action = true;
+                            } else {
+                                select_all_action = true;
+                            }
+                        }
+                    } else if ui
+                        .add(ButtonStyle::secondary("批量选择", palette))
+                        .on_hover_text("Ctrl+点击可快速多选；支持 Ctrl+A 全选、Delete 移到回收站")
+                        .clicked()
+                    {
+                        toggle_selection_mode = true;
                     }
                 });
             });
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("横向动作带：拖动卡片、使用滚轮，或直接查看静态 / 动态动作。")
-                        .color(palette.faint)
-                        .size(11.0),
-                );
+                let hint = if selecting {
+                    format!(
+                        "已选 {selected_count} / {} · Ctrl+点击多选 · Shift+点击连选 · Ctrl+A 全选 · Delete 移到回收站 · Esc 退出",
+                        actions.len()
+                    )
+                } else {
+                    "横向动作带：拖动卡片或使用滚轮；卡片默认显示静态首帧。".to_string()
+                };
+                ui.label(RichText::new(hint).color(palette.faint).size(11.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("右键动作卡片可移到回收站")
-                            .color(palette.faint)
-                            .size(11.0),
+                        RichText::new(if selecting {
+                            "单击卡片切换选中状态"
+                        } else {
+                            "右键可移到回收站 · Ctrl+点击可快速多选"
+                        })
+                        .color(palette.faint)
+                        .size(11.0),
                     );
                 });
             });
@@ -2372,7 +2513,8 @@ impl SequenceFxApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         for variant in &actions {
-                            let (thumbnail, _) = self.ready_variant_thumbnail(variant);
+                            let thumbnail = self.ready_variant_thumbnail(variant);
+                            let selected = self.variant_selection.contains(&variant.id);
                             let response = variant_card(
                                 ui,
                                 variant,
@@ -2381,9 +2523,47 @@ impl SequenceFxApp {
                                 236.0,
                                 tone,
                                 &group.name,
+                                selected,
+                                selecting,
                             );
                             if response.clicked() {
-                                ctx.copy_text(variant.symbol_name.clone());
+                                if selecting || ctrl_held || shift_held {
+                                    if shift_held {
+                                        if let Some(anchor) = self.variant_select_anchor {
+                                            if let (Some(anchor_index), Some(target_index)) = (
+                                                actions
+                                                    .iter()
+                                                    .position(|item| item.id == anchor),
+                                                actions
+                                                    .iter()
+                                                    .position(|item| item.id == variant.id),
+                                            ) {
+                                                let (low, high) = if anchor_index <= target_index {
+                                                    (anchor_index, target_index)
+                                                } else {
+                                                    (target_index, anchor_index)
+                                                };
+                                                for item in &actions[low..=high] {
+                                                    self.variant_selection.insert(item.id);
+                                                }
+                                            } else {
+                                                self.variant_selection.insert(variant.id);
+                                                self.variant_select_anchor = Some(variant.id);
+                                            }
+                                        } else {
+                                            self.variant_selection.insert(variant.id);
+                                            self.variant_select_anchor = Some(variant.id);
+                                        }
+                                    } else {
+                                        if !self.variant_selection.remove(&variant.id) {
+                                            self.variant_selection.insert(variant.id);
+                                        }
+                                        self.variant_select_anchor = Some(variant.id);
+                                    }
+                                    self.variant_selection_mode = true;
+                                } else {
+                                    ctx.copy_text(variant.symbol_name.clone());
+                                }
                             }
                             response.context_menu(|ui| {
                                 ui.label(RichText::new(&variant.name).color(palette.muted));
@@ -2397,6 +2577,46 @@ impl SequenceFxApp {
                     });
                 });
         });
+
+        if close_tray {
+            self.expanded_character = None;
+            self.variant_selection.clear();
+            self.variant_select_anchor = None;
+            self.variant_selection_mode = false;
+        }
+        if escape_pressed {
+            self.variant_selection_mode = false;
+            self.variant_selection.clear();
+            self.variant_select_anchor = None;
+        }
+        if toggle_selection_mode {
+            if self.variant_selection_mode {
+                self.variant_selection_mode = false;
+                self.variant_selection.clear();
+                self.variant_select_anchor = None;
+            } else {
+                self.variant_selection_mode = true;
+            }
+        }
+        if select_all_action || (select_all_pressed && !all_selected) {
+            self.variant_selection
+                .extend(actions.iter().map(|variant| variant.id));
+            self.variant_select_anchor = actions.first().map(|variant| variant.id);
+            self.variant_selection_mode = true;
+        } else if select_all_pressed && all_selected {
+            self.variant_selection.clear();
+            self.variant_select_anchor = None;
+        }
+        if clear_selection_action {
+            self.variant_selection.clear();
+            self.variant_select_anchor = None;
+        }
+        if delete_action || (delete_pressed && !self.variant_selection.is_empty()) {
+            batch_trash_variants.extend(self.variant_selection.iter().copied());
+            self.variant_selection.clear();
+            self.variant_select_anchor = None;
+            self.variant_selection_mode = false;
+        }
         if self.reveal_character_actions {
             ui.scroll_to_rect(tray.response.rect, Some(Align::Max));
             self.reveal_character_actions = false;
@@ -2411,8 +2631,8 @@ impl SequenceFxApp {
         classified_effects: Vec<Effect>,
     ) {
         let palette = self.palette;
-        let backgrounds = self.filtered_backgrounds();
-        if backgrounds.is_empty() && classified_effects.is_empty() {
+        let stage_background = self.settings.default_stage_background;
+        if self.filtered_background_count() == 0 && classified_effects.is_empty() {
             ui.add_space(SPACE_2XL * 2.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -2443,6 +2663,12 @@ impl SequenceFxApp {
             return;
         }
 
+        let all_backgrounds = std::mem::take(&mut self.backgrounds);
+        let query = self.search.trim().to_lowercase();
+        let backgrounds = all_backgrounds
+            .iter()
+            .filter(|asset| self.background_matches(asset, &query))
+            .collect::<Vec<_>>();
         let mut edit_id: Option<i64> = None;
         let mut open_effect: Option<i64> = None;
         ScrollArea::vertical()
@@ -2483,7 +2709,15 @@ impl SequenceFxApp {
                             ui.spacing_mut().item_spacing.x = gap;
                             for effect in row {
                                 let thumbnail = self.thumbnails.get(&effect.id);
-                                if effect_card(ui, effect, thumbnail, palette, card_width).clicked()
+                                if effect_card(
+                                    ui,
+                                    effect,
+                                    thumbnail,
+                                    palette,
+                                    card_width,
+                                    stage_background,
+                                )
+                                .clicked()
                                 {
                                     open_effect = Some(effect.id);
                                 }
@@ -2493,6 +2727,7 @@ impl SequenceFxApp {
                     }
                 }
             });
+        self.backgrounds = all_backgrounds;
         if let Some(id) = edit_id {
             if id > 0 {
                 if let Some(asset) = self.backgrounds.iter().find(|asset| asset.id == id) {
@@ -2558,7 +2793,7 @@ impl eframe::App for SequenceFxApp {
             self.last_disk_refresh = Instant::now();
             self.refresh();
         }
-        if character_surface && self.last_output_scan.elapsed() >= Duration::from_secs(2) {
+        if self.library.is_some() && self.last_output_scan.elapsed() >= Duration::from_secs(1) {
             self.last_output_scan = Instant::now();
             if let Some(library) = self.library.clone() {
                 match library.queue_modified_variant_previews() {
@@ -2586,26 +2821,25 @@ impl eframe::App for SequenceFxApp {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
+        // Cards stay on their first frame; only the detail preview and active jobs advance.
         if self.scanning
             || self.importing
             || self.exporting
-            || has_character_work
+            || self.animate_launching
             || self.preview.as_ref().is_some_and(|p| p.playing)
-            || (character_surface
-                && (self
-                    .expression_packs
-                    .iter()
-                    .flat_map(|pack| pack.items.iter())
-                    .any(|item| {
-                        item.preview_status == "ready" && item.subtype == "dynamic_action"
-                    })
-                    || self.character_variants.iter().any(|variant| {
-                        variant.preview_status == "ready" && variant.subtype == "dynamic_action"
-                    })))
         {
             ctx.request_repaint_after(Duration::from_millis(32));
+        } else if has_character_work {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else if self.library.is_some() {
+            // Keep the lightweight managed-FLA fingerprint scan alive even when the window is
+            // idle or the user is editing a product in Animate on another page.
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
 
+        ctx.data_mut(|data| {
+            data.insert_temp(Id::new("sfx-motion-scale"), self.motion_scale());
+        });
         paint_ambient_background(ctx, self.palette);
         self.render_top(ctx);
         if self.library.is_some() {
@@ -2623,7 +2857,59 @@ impl eframe::App for SequenceFxApp {
 }
 
 impl SequenceFxApp {
+    fn page_rank(&self) -> i32 {
+        match self.view {
+            MainView::Library => match self.category_filter {
+                Some(AssetCategory::Character) => 1,
+                Some(AssetCategory::Background) => 3,
+                _ => 0,
+            },
+            MainView::Expressions => 2,
+            MainView::Detail => 1,
+            MainView::Trash => 4,
+            MainView::Settings => 5,
+        }
+    }
+
+    /// 0.0 disables motion; otherwise a multiplier around 1.0 for animation durations.
+    fn motion_scale(&self) -> f32 {
+        if self.settings.animations {
+            self.settings.animation_scale.clamp(0.5, 1.5)
+        } else {
+            0.0
+        }
+    }
+
+    fn start_view_transition(&mut self, direction: f32) {
+        let scale = self.motion_scale();
+        if scale <= 0.0 {
+            self.view_transition = None;
+            return;
+        }
+        self.view_transition = Some(ViewTransition {
+            started: Instant::now(),
+            duration: 0.28 * scale,
+            direction,
+        });
+    }
+
+    fn transition_between(&mut self, from_rank: i32, to_rank: i32) {
+        let direction = if to_rank >= from_rank { 1.0 } else { -1.0 };
+        self.start_view_transition(direction);
+    }
+
+    fn set_theme(&mut self, ctx: &Context, theme: ThemeKind) {
+        if self.settings.theme == theme {
+            return;
+        }
+        self.settings.theme = theme;
+        self.settings.save();
+        self.palette = apply_theme(ctx, theme);
+        ctx.request_repaint();
+    }
+
     fn select_category(&mut self, category: Option<AssetCategory>) {
+        let from_rank = self.page_rank();
         self.view = MainView::Library;
         self.category_filter = category;
         self.character_filter = None;
@@ -2633,15 +2919,36 @@ impl SequenceFxApp {
         self.favorites_only = false;
         self.close_detail();
         self.refresh();
+        self.transition_between(from_rank, self.page_rank());
     }
 
     fn select_expressions(&mut self) {
+        let from_rank = self.page_rank();
         self.close_detail();
         self.category_filter = None;
         self.active_tag = None;
         self.favorites_only = false;
         self.view = MainView::Expressions;
         self.refresh();
+        self.transition_between(from_rank, self.page_rank());
+    }
+
+    fn select_trash(&mut self) {
+        let from_rank = self.page_rank();
+        self.close_detail();
+        self.view = MainView::Trash;
+        self.refresh();
+        self.transition_between(from_rank, self.page_rank());
+    }
+
+    fn select_settings(&mut self) {
+        let from_rank = self.page_rank();
+        self.close_detail();
+        self.view = MainView::Settings;
+        self.settings_usage = None;
+        self.animate_path_checked = false;
+        self.refresh();
+        self.transition_between(from_rank, self.page_rank());
     }
 
     fn render_top(&mut self, ctx: &Context) {
@@ -2660,7 +2967,7 @@ impl SequenceFxApp {
             )
             .show(ctx, |ui| {
                 let outer_width = ui.available_width();
-                let response = glass_frame(
+                glass_frame(
                     palette,
                     24,
                     Margin::symmetric(16, 11),
@@ -2688,7 +2995,7 @@ impl SequenceFxApp {
                         ui.painter()
                             .circle_filled(dot_rect.center(), 3.0, palette.success);
                         dot_response.on_hover_text(
-                            "打开 Animate 中的 SequenceFX 面板后，会自动执行预览与合成任务",
+                            "生成预览或成品时会自动唤起 Animate 与 SequenceFX 面板，并执行预览与合成任务",
                         );
                         if ui.available_width() > 1020.0 {
                             ui.label(
@@ -2699,55 +3006,127 @@ impl SequenceFxApp {
                         }
                         ui.add_space(12.0);
 
-                        let effects_selected = self.view == MainView::Library
-                            && self.category_filter == Some(AssetCategory::Effect);
-                        if nav_tab(ui, "特效", effects_selected, palette) {
-                            self.select_category(Some(AssetCategory::Effect));
+                        let tabs = [
+                            (
+                                "特效",
+                                self.view == MainView::Library
+                                    && self.category_filter == Some(AssetCategory::Effect),
+                                0,
+                            ),
+                            (
+                                "角色",
+                                self.view == MainView::Library
+                                    && self.category_filter == Some(AssetCategory::Character),
+                                1,
+                            ),
+                            ("表情包", self.view == MainView::Expressions, 2),
+                            (
+                                "背景",
+                                self.view == MainView::Library
+                                    && self.category_filter == Some(AssetCategory::Background),
+                                3,
+                            ),
+                            ("回收站", self.view == MainView::Trash, 4),
+                            ("设置", self.view == MainView::Settings, 5),
+                        ];
+                        let track_slot = ui.painter().add(egui::Shape::Noop);
+                        let pill_shadow_slot = ui.painter().add(egui::Shape::Noop);
+                        let pill_slot = ui.painter().add(egui::Shape::Noop);
+                        let mut tabs_union: Option<egui::Rect> = None;
+                        let mut selected_rect: Option<egui::Rect> = None;
+                        for (label, selected, index) in tabs {
+                            let (rect, response) = nav_tab(ui, label, selected, palette);
+                            tabs_union = Some(match tabs_union {
+                                Some(union) => union.union(rect),
+                                None => rect,
+                            });
+                            if selected {
+                                selected_rect = Some(rect);
+                            }
+                            if response.clicked() {
+                                match index {
+                                    0 => self.select_category(Some(AssetCategory::Effect)),
+                                    1 => self.select_category(Some(AssetCategory::Character)),
+                                    2 => self.select_expressions(),
+                                    3 => self.select_category(Some(AssetCategory::Background)),
+                                    4 => self.select_trash(),
+                                    _ => self.select_settings(),
+                                }
+                            }
                         }
-                        let character_selected = self.view == MainView::Library
-                            && self.category_filter == Some(AssetCategory::Character);
-                        if nav_tab(ui, "角色", character_selected, palette) {
-                            self.select_category(Some(AssetCategory::Character));
+                        if let Some(union) = tabs_union {
+                            let track_rect = union.expand2(Vec2::new(6.0, 4.0));
+                            let mut track = egui::epaint::RectShape::filled(
+                                track_rect,
+                                16.0,
+                                palette.canvas,
+                            );
+                            track.stroke = Stroke::new(1.0_f32, palette.glass_border);
+                            track.stroke_kind = egui::StrokeKind::Inside;
+                            ui.painter().set(track_slot, track);
                         }
-                        if nav_tab(ui, "表情包", self.view == MainView::Expressions, palette) {
-                            self.select_expressions();
-                        }
-                        let background_selected = self.view == MainView::Library
-                            && self.category_filter == Some(AssetCategory::Background);
-                        if nav_tab(ui, "背景", background_selected, palette) {
-                            self.select_category(Some(AssetCategory::Background));
-                        }
-                        if nav_tab(ui, "回收站", self.view == MainView::Trash, palette) {
-                            self.close_detail();
-                            self.view = MainView::Trash;
-                            self.refresh();
+                        if let Some(rect) = selected_rect {
+                            let animation_time = motion_time(ui.ctx(), 0.24);
+                            let x = ui.ctx().animate_value_with_time(
+                                Id::new("nav-pill-x"),
+                                rect.left(),
+                                animation_time,
+                            );
+                            let width = ui.ctx().animate_value_with_time(
+                                Id::new("nav-pill-width"),
+                                rect.width(),
+                                animation_time,
+                            );
+                            let pill_rect = egui::Rect::from_min_size(
+                                egui::pos2(x, rect.top()),
+                                Vec2::new(width, rect.height()),
+                            );
+                            let mut shadow = egui::epaint::RectShape::filled(
+                                pill_rect.translate(Vec2::new(0.0, 2.0)),
+                                12.0,
+                                palette.shadow.gamma_multiply(0.32),
+                            );
+                            shadow.blur_width = 8.0;
+                            ui.painter().set(pill_shadow_slot, shadow);
+                            let mut shape =
+                                egui::epaint::RectShape::filled(pill_rect, 12.0, palette.selected);
+                            shape.stroke =
+                                Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.28));
+                            shape.stroke_kind = egui::StrokeKind::Inside;
+                            ui.painter().set(pill_slot, shape);
                         }
 
+                        let compact = outer_width < 980.0;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let theme_label = if self.settings.dark {
-                                "浅色"
-                            } else {
-                                "深色"
-                            };
-                            if ui
-                                .add(ButtonStyle::glass(theme_label, palette))
-                                .on_hover_text("切换界面和原生标题栏主题")
+                            let current_theme = self.palette.theme;
+                            if theme_switch_button(ui, current_theme, palette)
+                                .on_hover_text(format!(
+                                    "当前主题：{} · 点击切换到 {}",
+                                    current_theme.label(),
+                                    current_theme.next().label()
+                                ))
                                 .clicked()
                             {
-                                self.settings.dark = !self.settings.dark;
-                                self.settings.save();
-                                self.palette = apply_theme(ctx, self.settings.dark);
+                                let next = current_theme.next();
+                                self.set_theme(ctx, next);
+                                self.notify(format!("已切换主题：{}", next.label()), false);
                             }
-                            if ui
-                                .add(ButtonStyle::glass("素材库", palette))
-                                .on_hover_text("打开或创建另一个独立素材库目录")
-                                .clicked()
+                            if !compact
+                                && ui
+                                    .add(ButtonStyle::glass("素材库", palette))
+                                    .on_hover_text("打开或创建另一个独立素材库目录")
+                                    .clicked()
                             {
                                 self.choose_library();
                             }
-                            if self.view != MainView::Detail && self.view != MainView::Trash {
+                            if !matches!(
+                                self.view,
+                                MainView::Detail | MainView::Trash | MainView::Settings
+                            ) {
+                                let reserved = if compact { 76.0 } else { 196.0 };
+                                let minimum = if compact { 96.0 } else { 120.0 };
                                 let search_width =
-                                    (ui.available_width() - 196.0).clamp(132.0, 220.0);
+                                    (ui.available_width() - reserved).clamp(minimum, 220.0);
                                 glass_frame(
                                     palette,
                                     14,
@@ -2766,13 +3145,6 @@ impl SequenceFxApp {
                         });
                     });
                 });
-                paint_glass_glint(
-                    &ui.painter_at(response.response.rect),
-                    response.response.rect,
-                    24.0,
-                    palette,
-                    true,
-                );
             });
     }
 
@@ -2803,18 +3175,41 @@ impl SequenceFxApp {
                     28.0,
                 );
                 let inner = rect.shrink(24.0);
+                let mut content_offset = Vec2::ZERO;
+                let mut content_opacity = 1.0_f32;
+                if let Some(transition) = &self.view_transition {
+                    let progress = (transition.started.elapsed().as_secs_f32()
+                        / transition.duration.max(0.001))
+                    .clamp(0.0, 1.0);
+                    if progress >= 1.0 {
+                        self.view_transition = None;
+                    } else {
+                        let eased = 1.0 - (1.0 - progress).powi(3);
+                        content_opacity = 0.22 + 0.78 * eased;
+                        content_offset = Vec2::new(
+                            transition.direction * (1.0 - eased) * 22.0,
+                            (1.0 - eased) * 10.0,
+                        );
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                }
+                let content_rect = inner.translate(content_offset);
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(inner)
+                        .max_rect(content_rect)
                         .layout(Layout::top_down(Align::Min)),
                 );
                 content_ui.set_clip_rect(inner);
+                if content_opacity < 1.0 {
+                    content_ui.multiply_opacity(content_opacity);
+                }
                 match self.view {
                     MainView::Library | MainView::Expressions => {
                         self.render_library_grid(&mut content_ui, ctx)
                     }
                     MainView::Detail => self.render_detail(&mut content_ui, ctx),
                     MainView::Trash => self.render_trash(&mut content_ui),
+                    MainView::Settings => self.render_settings(&mut content_ui, ctx),
                 }
                 let _ = ui.allocate_rect(rect, Sense::hover());
             });
@@ -2823,7 +3218,13 @@ impl SequenceFxApp {
     fn render_library_grid(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         self.ensure_thumbnails();
         let palette = self.palette;
-        let effects = self.filtered_effects();
+        let stage_background = self.settings.default_stage_background;
+        let query = self.search.trim().to_lowercase();
+        let filtered_effect_count = self
+            .effects
+            .iter()
+            .filter(|effect| self.effect_matches(effect, &query))
+            .count();
         let fla_count = self.filtered_fla_action_count();
         let expression_count = self
             .expression_packs
@@ -2835,15 +3236,15 @@ impl SequenceFxApp {
                     .count()
             })
             .sum::<usize>();
-        let variant_count = self.filtered_character_variants().len();
+        let variant_count = self.filtered_character_variant_count();
         let background_count = self.filtered_background_count();
         let display_count = if self.view == MainView::Expressions {
             expression_count
         } else {
             match self.category_filter {
-                Some(AssetCategory::Character) => effects.len() + fla_count + variant_count,
-                Some(AssetCategory::Background) => effects.len() + background_count,
-                Some(AssetCategory::Effect) => effects.len(),
+                Some(AssetCategory::Character) => filtered_effect_count + fla_count + variant_count,
+                Some(AssetCategory::Background) => filtered_effect_count + background_count,
+                Some(AssetCategory::Effect) => filtered_effect_count,
                 None => {
                     self.effects.len()
                         + self
@@ -2954,14 +3355,16 @@ impl SequenceFxApp {
         self.render_library_filters(ui);
         ui.add_space(SPACE_M);
         if self.category_filter == Some(AssetCategory::Character) {
-            self.render_character_library(ui, ctx, effects);
+            let classified = self.take_matching_effects(&query);
+            self.render_character_library(ui, ctx, classified);
             return;
         }
         if self.category_filter == Some(AssetCategory::Background) {
-            self.render_background_library(ui, ctx, effects);
+            let classified = self.take_matching_effects(&query);
+            self.render_background_library(ui, ctx, classified);
             return;
         }
-        if effects.is_empty() {
+        if filtered_effect_count == 0 {
             ui.add_space(SPACE_2XL * 2.0);
             ui.vertical_centered(|ui| {
                 let (title, description) = match self.category_filter {
@@ -3000,6 +3403,12 @@ impl SequenceFxApp {
             });
             return;
         }
+        let all_effects = std::mem::take(&mut self.effects);
+        let effects = all_effects
+            .iter()
+            .filter(|effect| self.effect_matches(effect, &query))
+            .collect::<Vec<_>>();
+        let mut open_effect: Option<i64> = None;
         ScrollArea::vertical()
             .id_salt("library_grid_scroll")
             .auto_shrink([false, false])
@@ -3013,14 +3422,37 @@ impl SequenceFxApp {
                         ui.spacing_mut().item_spacing.x = gap;
                         for effect in row {
                             let thumbnail = self.thumbnails.get(&effect.id);
-                            if effect_card(ui, effect, thumbnail, palette, card_width).clicked() {
-                                self.open_detail(effect.id, ctx);
+                            if effect_card(
+                                ui,
+                                effect,
+                                thumbnail,
+                                palette,
+                                card_width,
+                                stage_background,
+                            )
+                            .clicked()
+                            {
+                                open_effect = Some(effect.id);
                             }
                         }
                     });
                     ui.add_space(gap);
                 }
             });
+        drop(effects);
+        self.effects = all_effects;
+        if let Some(id) = open_effect {
+            self.open_detail(id, ctx);
+        }
+    }
+
+    fn take_matching_effects(&mut self, query: &str) -> Vec<Effect> {
+        let all = std::mem::take(&mut self.effects);
+        let (matching, remaining): (Vec<Effect>, Vec<Effect>) = all
+            .into_iter()
+            .partition(|effect| self.effect_matches(effect, query));
+        self.effects = remaining;
+        matching
     }
 
     fn render_library_filters(&mut self, ui: &mut egui::Ui) {
@@ -3035,8 +3467,17 @@ impl SequenceFxApp {
                             (CharacterSection::Templates, "合成母版"),
                             (CharacterSection::Sources, "角色原料"),
                         ] {
-                            if segment_tab(ui, label, self.character_section == section, palette) {
+                            if segment_tab(ui, label, self.character_section == section, palette)
+                                && self.character_section != section
+                            {
+                                let rank = |value: CharacterSection| match value {
+                                    CharacterSection::Products => 0,
+                                    CharacterSection::Templates => 1,
+                                    CharacterSection::Sources => 2,
+                                };
+                                let from = rank(self.character_section);
                                 self.character_section = section;
+                                self.transition_between(from, rank(section));
                             }
                         }
                     });
@@ -3065,22 +3506,6 @@ impl SequenceFxApp {
                             self.character_filter = Some("dynamic_action".into());
                         }
                     });
-                } else if self.character_section == CharacterSection::Sources {
-                    glass_frame(
-                        palette,
-                        16,
-                        Margin::symmetric(14, 9),
-                        GlassKind::Card,
-                    )
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "角色原料 FLA：查看原始角色、动作与符号来源；此页不混入表情包和成品卡片。",
-                                )
-                                .color(palette.muted)
-                                .size(12.0),
-                            );
-                        });
                 }
             }
             Some(AssetCategory::Background) => {
@@ -3177,6 +3602,7 @@ impl SequenceFxApp {
         ui.horizontal(|ui| {
             if ui.add(ButtonStyle::secondary("返回", palette)).clicked() {
                 self.close_detail();
+                self.start_view_transition(-1.0);
             }
             ui.add_space(SPACE_S);
             ui.label(
@@ -3202,7 +3628,7 @@ impl SequenceFxApp {
                 ui.allocate_ui_with_layout(
                     egui::vec2(preview_width, ui.available_height()),
                     Layout::top_down(Align::Min),
-                    |ui| self.render_preview(ui, ctx),
+                    |ui| self.render_preview(ui, ctx, &effect),
                 );
                 ui.add_space(SPACE_L);
                 ui.allocate_ui_with_layout(
@@ -3216,16 +3642,17 @@ impl SequenceFxApp {
                 .id_salt("narrow_detail")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
-                    self.render_preview(ui, ctx);
+                    self.render_preview(ui, ctx, &effect);
                     ui.add_space(SPACE_L);
                     self.render_detail_meta(ui, &effect);
                 });
         }
     }
 
-    fn render_preview(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+    fn render_preview(&mut self, ui: &mut egui::Ui, ctx: &Context, effect: &Effect) {
         self.request_preview_window(ctx);
         let palette = self.palette;
+        let fallback_background = self.settings.default_stage_background;
         glass_frame(palette, 20, Margin::same(14), GlassKind::Card).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let stage_height = (ui.available_height() - 98.0).clamp(280.0, 590.0);
@@ -3234,25 +3661,13 @@ impl SequenceFxApp {
                 Sense::click_and_drag(),
             );
             let painter = ui.painter_at(stage);
-            painter.rect_filled(
-                stage,
-                8.0,
-                if palette.dark {
-                    Color32::from_rgb(19, 21, 23)
-                } else {
-                    Color32::from_rgb(226, 225, 221)
-                },
-            );
+            let stage_background = self
+                .preview
+                .as_ref()
+                .map(|preview| preview.stage_background)
+                .unwrap_or(fallback_background);
+            paint_stage_backdrop(&painter, stage, 8.0, stage_background, palette);
             if let Some(preview) = self.preview.as_mut() {
-                match preview.stage_background {
-                    StageBackground::Checker => paint_checker(&painter, stage),
-                    StageBackground::Dark => {
-                        painter.rect_filled(stage, 8.0, Color32::from_rgb(20, 22, 24));
-                    }
-                    StageBackground::Light => {
-                        painter.rect_filled(stage, 8.0, Color32::from_rgb(238, 238, 234));
-                    }
-                }
                 if response.dragged() {
                     preview.pan += response.drag_delta();
                 }
@@ -3262,12 +3677,20 @@ impl SequenceFxApp {
                         preview.zoom = (preview.zoom * (1.0 + scroll * 0.0015)).clamp(0.1, 8.0);
                     }
                 }
+                let canvas_aspect = effect.width.max(1) as f32 / effect.height.max(1) as f32;
+                let canvas_size = fit_aspect(canvas_aspect, stage.size() * 0.88) * preview.zoom;
+                let canvas_rect =
+                    egui::Rect::from_center_size(stage.center() + preview.pan, canvas_size);
+                let overlay_text = if stage_background == StageBackground::Light {
+                    Color32::from_rgb(46, 52, 62)
+                } else {
+                    Color32::from_white_alpha(210)
+                };
                 if let Some(texture) = preview.textures.get(&preview.current) {
                     let base = texture.size_vec2();
-                    let scale = fit_scale(base, stage.size() * 0.88);
-                    let size = base * scale * preview.zoom;
-                    let center = stage.center() + preview.pan;
-                    let image_rect = egui::Rect::from_center_size(center, size);
+                    let scale = fit_scale(base, canvas_rect.size());
+                    let image_rect =
+                        egui::Rect::from_center_size(canvas_rect.center(), base * scale);
                     painter.image(
                         texture.id(),
                         image_rect,
@@ -3276,11 +3699,11 @@ impl SequenceFxApp {
                     );
                 } else {
                     painter.text(
-                        stage.center(),
+                        canvas_rect.center(),
                         Align2::CENTER_CENTER,
                         "正在准备预览…",
                         FontId::proportional(14.0),
-                        Color32::from_white_alpha(180),
+                        overlay_text,
                     );
                 }
                 painter.text(
@@ -3288,7 +3711,7 @@ impl SequenceFxApp {
                     Align2::LEFT_BOTTOM,
                     format!("第 {} / {} 帧", preview.current + 1, preview.length()),
                     FontId::proportional(12.0),
-                    Color32::from_white_alpha(210),
+                    overlay_text,
                 );
             }
             ui.add_space(SPACE_M);
@@ -3418,7 +3841,7 @@ impl SequenceFxApp {
                             AssetCategory::Effect => {}
                             AssetCategory::Character => {
                                 ui.add_space(SPACE_M);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_top(|ui| {
                                     ui.vertical(|ui| {
                                         field_label(ui, "动作类型", palette);
                                         ComboBox::from_id_salt("character_subtype")
@@ -3453,7 +3876,7 @@ impl SequenceFxApp {
                             AssetCategory::Background => {
                                 ui.add_space(SPACE_M);
                                 let previous_subtype = form.subtype.clone();
-                                ui.horizontal(|ui| {
+                                ui.horizontal_top(|ui| {
                                     ui.vertical(|ui| {
                                         field_label(ui, "背景类型", palette);
                                         ComboBox::from_id_salt("background_subtype")
@@ -3517,7 +3940,7 @@ impl SequenceFxApp {
                             }
                         }
                         ui.add_space(SPACE_M);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
                             ui.vertical(|ui| {
                                 field_label(ui, "预览帧率", palette);
                                 ui.add(
@@ -3531,7 +3954,20 @@ impl SequenceFxApp {
                             ui.add_space(SPACE_M);
                             ui.vertical(|ui| {
                                 field_label(ui, "画布", palette);
-                                ui.label(format!("{} × {} px", effect.width, effect.height));
+                                ui.add_space(6.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(132.0, 24.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} × {} px",
+                                                effect.width, effect.height
+                                            ))
+                                            .color(palette.text),
+                                        );
+                                    },
+                                );
                             });
                         });
                         ui.add_space(SPACE_M);
@@ -3695,9 +4131,23 @@ impl SequenceFxApp {
         };
         let mut removed = 0usize;
         let mut errors = Vec::new();
-        for item in items {
+        let effect_ids = items
+            .iter()
+            .filter(|item| item.kind == TrashItemKind::Effect)
+            .map(|item| item.id)
+            .collect::<Vec<_>>();
+        if !effect_ids.is_empty() {
+            match library.purge_effects(&effect_ids) {
+                Ok(count) => removed += count,
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        for item in items
+            .iter()
+            .filter(|item| item.kind != TrashItemKind::Effect)
+        {
             let result = match item.kind {
-                TrashItemKind::Effect => library.purge_effect(item.id),
+                TrashItemKind::Effect => continue,
                 TrashItemKind::FlaProject => library.purge_fla_project(item.id),
                 TrashItemKind::CharacterVariant => library.purge_character_variant(item.id),
                 TrashItemKind::Background => library.purge_background(item.id),
@@ -4179,15 +4629,781 @@ impl SequenceFxApp {
             });
     }
 
+    fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        let palette = self.palette;
+        if self.settings_usage.is_none() && !self.settings_usage_failed {
+            if let Some(result) = self.library.as_ref().map(Library::storage_usage) {
+                match result {
+                    Ok(usage) => self.settings_usage = Some(usage),
+                    Err(_) => self.settings_usage_failed = true,
+                }
+            }
+        }
+
+        let mut reset_preferences = false;
+        let mut theme_choice: Option<ThemeKind> = None;
+        let mut preferences_changed = false;
+        let mut choose_library = false;
+        let mut reveal_path: Option<PathBuf> = None;
+        let mut refresh_usage = false;
+        let mut clear_cache = false;
+        let mut copy_text: Option<String> = None;
+        let mut choose_animate_path = false;
+        let mut launch_animate_now = false;
+        if !self.animate_path_checked {
+            self.detected_animate_path =
+                animate::find_executable(self.settings.animate_path.as_deref());
+            self.animate_path_checked = true;
+        }
+        let animate_executable = self.detected_animate_path.clone();
+        let animate_configured = self.settings.animate_path.is_some();
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("设置")
+                    .font(FontId::new(24.0, FontKind::Strong.family()))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new("主题、动效、预览默认值与素材库管理")
+                    .color(palette.muted)
+                    .size(12.0),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(ButtonStyle::secondary("恢复默认设置", palette))
+                    .on_hover_text("恢复默认主题、动效与预览设置，保留当前素材库")
+                    .clicked()
+                {
+                    reset_preferences = true;
+                }
+            });
+        });
+        ui.add_space(SPACE_M);
+
+        let library_root = self
+            .library
+            .as_ref()
+            .map(|library| library.root().to_path_buf());
+        let usage = self.settings_usage;
+        let usage_failed = self.settings_usage_failed;
+
+        ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                            glass_frame(palette, 20, Margin::same(18), GlassKind::Card).show(
+                                ui,
+                                |ui| {
+                                    ui.set_width(ui.available_width());
+                                    settings_section_header(
+                                        ui,
+                                        "外观与动效",
+                                        "切换界面主题，并控制页面切换、悬停与提示动效。",
+                                        palette,
+                                    );
+                                    ui.add_space(SPACE_M);
+                                    let gap = SPACE_M;
+                                    let available = ui.available_width();
+                                    let columns: usize = if available >= 520.0 {
+                                        ThemeKind::ALL.len()
+                                    } else {
+                                        1
+                                    };
+                                    let card_width = ((available
+                                        - gap * (columns.saturating_sub(1) as f32))
+                                        / columns as f32)
+                                        .floor()
+                                        .max(160.0);
+                                    for row in ThemeKind::ALL.chunks(columns) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            for theme in row {
+                                                if theme_card(
+                                                    ui,
+                                                    *theme,
+                                                    self.settings.theme == *theme,
+                                                    palette,
+                                                    card_width,
+                                                )
+                                                .clicked()
+                                                {
+                                                    theme_choice = Some(*theme);
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(SPACE_S);
+                                    }
+                                    ui.add_space(SPACE_XS);
+                                    if setting_toggle_row(
+                                        ui,
+                                        palette,
+                                        "settings-animations",
+                                        "启用界面动效",
+                                        "页面切换、导航指示条、卡片悬停与提示淡入淡出",
+                                        &mut self.settings.animations,
+                                    ) {
+                                        preferences_changed = true;
+                                    }
+                                    ui.add_space(SPACE_S);
+                                    let animations_enabled = self.settings.animations;
+                                    let mut scale = self.settings.animation_scale;
+                                    ui.horizontal(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.label(
+                                                RichText::new("动效时长")
+                                                    .color(if animations_enabled {
+                                                        palette.text
+                                                    } else {
+                                                        palette.faint
+                                                    })
+                                                    .size(13.0),
+                                            );
+                                            ui.label(
+                                                RichText::new("越小越干脆，越大越舒缓")
+                                                    .color(palette.muted)
+                                                    .size(11.0),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("×{scale:.2}"))
+                                                        .color(if animations_enabled {
+                                                            palette.accent
+                                                        } else {
+                                                            palette.faint
+                                                        })
+                                                        .size(12.0),
+                                                );
+                                                ui.add_enabled_ui(animations_enabled, |ui| {
+                                                    ui.add(
+                                                        egui::Slider::new(
+                                                            &mut scale,
+                                                            0.5..=1.5,
+                                                        )
+                                                        .step_by(0.05)
+                                                        .show_value(false),
+                                                    );
+                                                });
+                                            },
+                                        );
+                                    });
+                                    if (scale - self.settings.animation_scale).abs() > f32::EPSILON {
+                                        self.settings.animation_scale = scale.clamp(0.5, 1.5);
+                                        preferences_changed = true;
+                                    }
+                                },
+                            );
+
+                            ui.add_space(SPACE_M);
+                            glass_frame(palette, 20, Margin::same(18), GlassKind::Card).show(
+                                ui,
+                                |ui| {
+                                    ui.set_width(ui.available_width());
+                                    settings_section_header(
+                                        ui,
+                                        "预览与播放",
+                                        "新建导入与打开详情时采用的默认预览行为。",
+                                        palette,
+                                    );
+                                    ui.add_space(SPACE_M);
+                                    let fps_changed = setting_control_row(
+                                        ui,
+                                        palette,
+                                        "默认导入帧率",
+                                        "扫描新素材后预填到导入检查页，可在确认前逐组修改",
+                                        |ui| {
+                                            ui.add(
+                                                DragValue::new(
+                                                    &mut self.settings.default_import_fps,
+                                                )
+                                                .range(1.0..=240.0)
+                                                .speed(1.0)
+                                                .suffix(" fps"),
+                                            )
+                                            .changed()
+                                        },
+                                    );
+                                    if fps_changed {
+                                        self.settings.default_import_fps =
+                                            self.settings.default_import_fps.clamp(1.0, 240.0);
+                                        preferences_changed = true;
+                                    }
+                                    ui.add_space(SPACE_S);
+                                    if setting_toggle_row(
+                                        ui,
+                                        palette,
+                                        "settings-default-loop",
+                                        "默认循环播放",
+                                        "打开特效详情时预览默认循环播放",
+                                        &mut self.settings.default_loop,
+                                    ) {
+                                        preferences_changed = true;
+                                    }
+                                    ui.add_space(SPACE_S);
+                                    if setting_toggle_row(
+                                        ui,
+                                        palette,
+                                        "settings-auto-play",
+                                        "打开详情后自动播放",
+                                        "进入特效详情页立即开始播放；关闭则停在第一帧",
+                                        &mut self.settings.auto_play_preview,
+                                    ) {
+                                        preferences_changed = true;
+                                    }
+                                    ui.add_space(SPACE_S);
+                                    let mut stage_changed = false;
+                                    setting_control_row(
+                                        ui,
+                                        palette,
+                                        "默认预览背景",
+                                        "预览舞台与特效／表情缩略图使用的底色，预览工具条中仍可临时切换",
+                                        |ui| {
+                                            ComboBox::from_id_salt("settings_stage_background")
+                                                .selected_text(
+                                                    self.settings.default_stage_background.label(),
+                                                )
+                                                .width(120.0)
+                                                .show_ui(ui, |ui| {
+                                                    for background in StageBackground::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self
+                                                                    .settings
+                                                                    .default_stage_background,
+                                                                background,
+                                                                background.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            stage_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                            stage_changed
+                                        },
+                                    );
+                                    if stage_changed {
+                                        preferences_changed = true;
+                                    }
+                                },
+                            );
+
+                            ui.add_space(SPACE_M);
+                            glass_frame(palette, 20, Margin::same(18), GlassKind::Card).show(
+                                ui,
+                                |ui| {
+                                    ui.set_width(ui.available_width());
+                                    settings_section_header(
+                                        ui,
+                                        "素材库与存储",
+                                        "当前素材库目录、磁盘占用和可重建缓存。",
+                                        palette,
+                                    );
+                                    ui.add_space(SPACE_M);
+                                    let row_width = ui.available_width();
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.set_max_width((row_width - 270.0).max(160.0));
+                                            field_label(ui, "当前素材库", palette);
+                                            match &library_root {
+                                                Some(root) => {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                root.display().to_string(),
+                                                            )
+                                                            .font(FontId::new(
+                                                                12.0,
+                                                                FontKind::Mono.family(),
+                                                            ))
+                                                            .color(palette.text),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                None => {
+                                                    ui.label(
+                                                        RichText::new("尚未打开素材库")
+                                                            .color(palette.faint),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .add(ButtonStyle::secondary("更换素材库", palette))
+                                                .on_hover_text("打开或创建另一个独立素材库目录")
+                                                .clicked()
+                                            {
+                                                choose_library = true;
+                                            }
+                                            if let Some(root) = &library_root {
+                                                if ui
+                                                    .add(ButtonStyle::secondary("打开目录", palette))
+                                                    .clicked()
+                                                {
+                                                    reveal_path = Some(root.clone());
+                                                }
+                                                let data_dir = root.join(".sfx");
+                                                if ui
+                                                    .add(ButtonStyle::secondary("数据目录", palette))
+                                                    .on_hover_text(
+                                                        "打开保存索引、原帧、成品代理帧与缓存的 .sfx 目录",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    reveal_path = Some(if data_dir.exists() {
+                                                        data_dir
+                                                    } else {
+                                                        root.clone()
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(SPACE_M);
+                                    if let Some(usage) = usage {
+                                        storage_usage_bar(ui, usage, palette);
+                                        ui.add_space(SPACE_S);
+                                        storage_row(
+                                            ui,
+                                            palette,
+                                            "原帧与母版",
+                                            usage.blob_bytes,
+                                            palette.accent,
+                                        );
+                                        storage_row(
+                                            ui,
+                                            palette,
+                                            "成品 FLA 与代理帧",
+                                            usage.variant_bytes,
+                                            palette.success,
+                                        );
+                                        storage_row(
+                                            ui,
+                                            palette,
+                                            "缩略图与缓存",
+                                            usage.cache_bytes,
+                                            palette.warning,
+                                        );
+                                        storage_row(
+                                            ui,
+                                            palette,
+                                            "数据库索引",
+                                            usage.database_bytes,
+                                            palette.muted,
+                                        );
+                                        ui.add_space(SPACE_XS);
+                                        storage_row(
+                                            ui,
+                                            palette,
+                                            "合计",
+                                            usage.total_bytes(),
+                                            palette.text,
+                                        );
+                                    } else if usage_failed {
+                                        ui.label(
+                                            RichText::new("无法读取素材库存储占用。")
+                                                .color(palette.danger)
+                                                .size(12.0),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("无法统计素材库存储占用。")
+                                                .color(palette.muted)
+                                                .size(12.0),
+                                        );
+                                    }
+                                    ui.add_space(SPACE_M);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(ButtonStyle::secondary("重新统计", palette))
+                                            .clicked()
+                                        {
+                                            refresh_usage = true;
+                                        }
+                                        if ui
+                                            .add(ButtonStyle::secondary(
+                                                "清理缩略图缓存",
+                                                palette,
+                                            ))
+                                            .on_hover_text(
+                                                "删除可自动重建的缩略图与 Animate 中间缓存，不影响原帧、成品和数据库",
+                                            )
+                                            .clicked()
+                                        {
+                                            clear_cache = true;
+                                        }
+                                        ui.label(
+                                            RichText::new("缓存会在下次浏览时按需重建")
+                                                .color(palette.faint)
+                                                .size(11.0),
+                                        );
+                                    });
+                                },
+                            );
+
+                            ui.add_space(SPACE_M);
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|duration| duration.as_millis() as u64)
+                                .unwrap_or(0);
+                            let last_ms = last_activity_ms();
+                            let animate_active =
+                                last_ms > 0 && now_ms.saturating_sub(last_ms) < 20_000;
+                            ctx.request_repaint_after(Duration::from_millis(1000));
+                            glass_frame(palette, 20, Margin::same(18), GlassKind::Card).show(
+                                ui,
+                                |ui| {
+                                    ui.set_width(ui.available_width());
+                                    settings_section_header(
+                                        ui,
+                                        "Animate 联动",
+                                        "桌面端通过本机命名管道接收 Adobe Animate CEP 面板的预览与合成任务。",
+                                        palette,
+                                    );
+                                    ui.add_space(SPACE_M);
+                                    ui.horizontal(|ui| {
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(12.0, 18.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            4.0,
+                                            if animate_active {
+                                                palette.success
+                                            } else if last_ms > 0 {
+                                                palette.warning
+                                            } else {
+                                                palette.faint
+                                            },
+                                        );
+                                        let status = if last_ms == 0 {
+                                            "尚未收到 Animate 面板请求".to_string()
+                                        } else {
+                                            let seconds = now_ms.saturating_sub(last_ms) / 1000;
+                                            if seconds < 3 {
+                                                "刚刚收到面板请求 · 联动正常".to_string()
+                                            } else if seconds < 60 {
+                                                format!("{seconds} 秒前收到面板请求")
+                                            } else if seconds < 3600 {
+                                                format!("{} 分钟前收到面板请求", seconds / 60)
+                                            } else if seconds < 86_400 {
+                                                format!("{} 小时前收到面板请求", seconds / 3600)
+                                            } else {
+                                                format!("{} 天前收到面板请求", seconds / 86_400)
+                                            }
+                                        };
+                                        ui.label(
+                                            RichText::new(status)
+                                                .color(if animate_active {
+                                                    palette.text
+                                                } else {
+                                                    palette.muted
+                                                })
+                                                .size(13.0),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(r"\\.\pipe\SequenceFX.v1")
+                                                        .font(FontId::new(
+                                                            11.0,
+                                                            FontKind::Mono.family(),
+                                                        ))
+                                                        .color(palette.faint),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(SPACE_S);
+                                    ui.label(
+                                        RichText::new(
+                                            "生成预览或成品时桌面端会自动唤起 Animate 并打开 SequenceFX 面板；面板会自动列出当前素材库并回传预览、表情与母版合成结果。若面板无法连接，请重新运行安装脚本并重启 Animate。",
+                                        )
+                                        .color(palette.muted)
+                                        .size(12.0),
+                                    );
+                                    ui.add_space(SPACE_M);
+                                    if setting_toggle_row(
+                                        ui,
+                                        palette,
+                                        "settings-auto-launch-animate",
+                                        "生成任务时自动唤起 Animate",
+                                        "生成预览或成品入队后，若 Animate 未运行会自动启动并打开 SequenceFX 面板",
+                                        &mut self.settings.auto_launch_animate,
+                                    ) {
+                                        preferences_changed = true;
+                                    }
+                                    ui.add_space(SPACE_S);
+                                    let animate_row_width = ui.available_width();
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.set_max_width((animate_row_width - 300.0).max(160.0));
+                                            field_label(ui, "Animate 程序", palette);
+                                            match &animate_executable {
+                                                Some(path) => {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(path.display().to_string())
+                                                                .font(FontId::new(
+                                                                    12.0,
+                                                                    FontKind::Mono.family(),
+                                                                ))
+                                                                .color(palette.text),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                None => {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "未自动检测到 Animate.exe，请手动选择程序路径",
+                                                        )
+                                                        .color(palette.warning)
+                                                        .size(12.0),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(ButtonStyle::primary(
+                                                        "立即启动",
+                                                        palette,
+                                                    ))
+                                                    .on_hover_text(
+                                                        "启动 Adobe Animate；已运行时只提示当前状态",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    launch_animate_now = true;
+                                                }
+                                                if ui
+                                                    .add(ButtonStyle::secondary(
+                                                        "选择程序…",
+                                                        palette,
+                                                    ))
+                                                    .on_hover_text(
+                                                        "手动指定 Animate.exe，适用于非默认安装目录",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    choose_animate_path = true;
+                                                }
+                                                if animate_configured
+                                                    && ui
+                                                        .add(ButtonStyle::secondary(
+                                                            "自动检测",
+                                                            palette,
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    self.settings.animate_path = None;
+                                                    self.animate_path_checked = false;
+                                                    preferences_changed = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(SPACE_M);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(ButtonStyle::secondary(
+                                                "复制面板安装命令",
+                                                palette,
+                                            ))
+                                            .on_hover_text("复制到剪贴板后，在仓库根目录的 PowerShell 中运行")
+                                            .clicked()
+                                        {
+                                            copy_text = Some(
+                                                "powershell -ExecutionPolicy Bypass -File .\\AnimatePanel\\install-panel-dev.ps1 -EnableDebugMode"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new("需在仓库根目录运行，并确保 Animate 已关闭")
+                                                .color(palette.faint)
+                                                .size(11.0),
+                                        );
+                                    });
+                                },
+                            );
+
+                            ui.add_space(SPACE_M);
+                            glass_frame(palette, 20, Margin::same(18), GlassKind::Card).show(
+                                ui,
+                                |ui| {
+                                    ui.set_width(ui.available_width());
+                                    settings_section_header(
+                                        ui,
+                                        "关于 SequenceFX",
+                                        "本地动画素材工作台 · 桌面端与 Animate CEP 面板协同。",
+                                        palette,
+                                    );
+                                    ui.add_space(SPACE_M);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "版本 v{}",
+                                                env!("CARGO_PKG_VERSION")
+                                            ))
+                                            .font(FontId::new(13.0, FontKind::Strong.family()))
+                                            .color(palette.text),
+                                        );
+                                        ui.label(
+                                            RichText::new("Rust · egui / eframe · SQLite")
+                                                .color(palette.muted)
+                                                .size(12.0),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(ButtonStyle::secondary(
+                                                        "复制版本信息",
+                                                        palette,
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    copy_text = Some(format!(
+                                                        "SequenceFX v{} · Windows x64 · egui / eframe",
+                                                        env!("CARGO_PKG_VERSION")
+                                                    ));
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(SPACE_S);
+                                    ui.label(
+                                        RichText::new(
+                                            "素材索引、原帧、成品代理帧与预览缓存全部保存在本机素材库目录，不会上传网络；与 Animate 的联动仅通过本机命名管道进行。",
+                                        )
+                                        .color(palette.muted)
+                                        .size(12.0),
+                                    );
+                                    ui.add_space(SPACE_XS);
+                                    ui.label(
+                                        RichText::new(
+                                            "MIT License · 偏好设置保存在程序同目录的 sequencefx.settings.json",
+                                        )
+                                        .color(palette.faint)
+                                        .size(11.0),
+                                    );
+                                },
+                            );
+                ui.add_space(SPACE_M);
+            });
+
+        if reset_preferences {
+            self.settings.reset_preferences();
+            self.settings.save();
+            self.palette = apply_theme(ctx, self.settings.theme);
+            self.view_transition = None;
+            self.settings_usage = None;
+            self.settings_usage_failed = false;
+            self.animate_path_checked = false;
+            ctx.clear_animations();
+            ctx.request_repaint();
+            self.notify("已恢复默认设置。", false);
+        } else {
+            if let Some(theme) = theme_choice {
+                self.set_theme(ctx, theme);
+                self.notify(format!("已切换主题：{}", theme.label()), false);
+            }
+            if preferences_changed {
+                self.settings.save();
+            }
+        }
+        if choose_animate_path {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择 Adobe Animate 程序")
+                .add_filter("Animate 可执行文件", &["exe"])
+                .pick_file()
+            {
+                self.settings.animate_path = Some(path);
+                self.settings.save();
+                self.animate_path_checked = false;
+                ctx.request_repaint();
+                self.notify("已保存 Animate 程序路径。", false);
+            }
+        }
+        if launch_animate_now {
+            self.request_animate_launch();
+        }
+        if choose_library {
+            self.choose_library();
+        }
+        if let Some(path) = reveal_path {
+            if let Err(error) = std::process::Command::new("explorer").arg(&path).spawn() {
+                self.notify(format!("无法打开目录：{error}"), true);
+            }
+        }
+        if refresh_usage {
+            self.settings_usage = None;
+            self.settings_usage_failed = false;
+        }
+        if clear_cache {
+            if let Some(library) = self.library.clone() {
+                match library.clear_thumbnail_cache() {
+                    Ok(freed) => {
+                        self.thumbnails.clear();
+                        self.thumbnail_requested.clear();
+                        self.settings_usage = None;
+                        self.settings_usage_failed = false;
+                        self.notify(
+                            format!("已清理缩略图缓存，释放 {}", format_bytes(freed)),
+                            false,
+                        );
+                    }
+                    Err(error) => self.notify(format!("清理缓存失败：{error}"), true),
+                }
+            }
+        }
+        if let Some(text) = copy_text {
+            ctx.copy_text(text);
+            self.notify("已复制到剪贴板。", false);
+        }
+    }
+
     fn render_toast(&mut self, ctx: &Context) {
         let Some(toast) = &self.toast else {
             return;
         };
         let palette = self.palette;
+        let now = Instant::now();
+        let scale = self.motion_scale();
+        let (opacity, slide) = if scale > 0.0 {
+            let appear =
+                (now.duration_since(toast.created).as_secs_f32() / (0.18 * scale)).clamp(0.0, 1.0);
+            let vanish = (toast.expires.saturating_duration_since(now).as_secs_f32()
+                / (0.25 * scale))
+                .clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - appear).powi(2);
+            (eased.min(vanish), (1.0 - eased) * 12.0)
+        } else {
+            (1.0, 0.0)
+        };
+        if opacity < 1.0 || slide > 0.5 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         egui::Area::new(egui::Id::new("toast"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_BOTTOM, [0.0, -24.0])
+            .anchor(Align2::CENTER_BOTTOM, [0.0, -24.0 + slide])
             .show(ctx, |ui| {
+                ui.set_opacity(opacity);
                 Frame::new()
                     .fill(if toast.error {
                         palette.danger
@@ -4794,6 +6010,21 @@ impl SequenceFxApp {
     }
 }
 
+/// Animation duration (seconds) for chrome motion, scaled by the user's motion setting.
+fn motion_time(ctx: &Context, base_seconds: f32) -> f32 {
+    let scale = ctx
+        .data(|data| data.get_temp::<f32>(Id::new("sfx-motion-scale")))
+        .unwrap_or(1.0);
+    base_seconds * scale
+}
+
+/// Eased 0..=1 hover amount so card shadows and fills animate instead of snapping.
+fn hover_progress(ui: &egui::Ui, hovered: bool, id_source: impl std::hash::Hash) -> f32 {
+    let id = ui.id().with(("hover", id_source));
+    ui.ctx()
+        .animate_bool_with_time(id, hovered, motion_time(ui.ctx(), 0.16))
+}
+
 fn request_preview_index(app: &mut SequenceFxApp, index: usize) {
     let Some(preview) = app.preview.as_mut() else {
         return;
@@ -4905,38 +6136,82 @@ fn segment_tab(ui: &mut egui::Ui, label: &str, selected: bool, palette: Palette)
     .clicked()
 }
 
-fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool, palette: Palette) -> bool {
-    ui.add_sized(
-        [
-            if label.chars().count() > 2 {
-                70.0
-            } else {
-                58.0
-            },
-            36.0,
-        ],
-        egui::Button::new(
-            RichText::new(label)
-                .color(if selected {
-                    palette.accent
-                } else {
-                    palette.muted
-                })
-                .family(FontKind::Strong.family()),
-        )
-        .fill(if selected {
-            palette.selected
-        } else {
-            Color32::TRANSPARENT
-        })
-        .stroke(if selected {
-            Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.24))
-        } else {
-            Stroke::NONE
-        })
-        .corner_radius(15),
-    )
-    .clicked()
+/// Top-bar navigation tab. The accent pill behind the selected tab is painted separately by
+/// the caller so it can slide between tabs.
+fn nav_tab(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    palette: Palette,
+) -> (egui::Rect, egui::Response) {
+    let width = if label.chars().count() > 2 {
+        60.0
+    } else {
+        48.0
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hover_t = hover_progress(ui, response.hovered(), ("nav-tab", label));
+    if hover_t > 0.005 && !selected {
+        ui.painter().rect_filled(
+            rect,
+            12.0,
+            palette.raised.lerp_to_gamma(palette.hover, hover_t),
+        );
+    }
+    let color = if selected {
+        palette.accent
+    } else {
+        palette.muted.lerp_to_gamma(palette.text, hover_t)
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(14.0, FontKind::Strong.family()),
+        color,
+    );
+    (rect, response)
+}
+
+/// Compact theme switch with a mini colour swatch, echoing the reference theme chips.
+fn theme_switch_button(ui: &mut egui::Ui, theme: ThemeKind, palette: Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(74.0, 36.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = hover_progress(ui, response.hovered(), "theme-switch");
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        14.0,
+        palette.raised.lerp_to_gamma(palette.hover, hovered),
+    );
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        13.5,
+        Stroke::new(1.0_f32, palette.glass_border),
+        egui::StrokeKind::Inside,
+    );
+    let preview = Palette::new(theme);
+    let swatch = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 22.0, rect.center().y),
+        Vec2::splat(11.0),
+    );
+    painter.rect_filled(swatch, 3.5, preview.canvas);
+    painter.rect_stroke(
+        swatch.shrink(0.5),
+        3.0,
+        Stroke::new(1.0_f32, preview.accent.gamma_multiply(0.85)),
+        egui::StrokeKind::Inside,
+    );
+    painter.circle_filled(swatch.center(), 2.2, preview.accent);
+    painter.text(
+        egui::pos2(rect.left() + 33.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        theme.short_label(),
+        FontId::new(13.0, FontKind::Body.family()),
+        palette.text,
+    );
+    response
 }
 
 fn category_label(category: AssetCategory) -> &'static str {
@@ -4991,24 +6266,18 @@ fn expression_item_card(
     thumbnail: Option<&TextureHandle>,
     palette: Palette,
     width: f32,
+    background: StageBackground,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 178.0), Sense::click());
     let painter = ui.painter_at(rect);
-    paint_glass_card(
-        &painter,
-        rect,
-        18.0,
-        palette,
-        response.hovered(),
-        response.has_focus(),
-    );
+    let hovered = hover_progress(ui, response.hovered(), ("expression-card", item.id));
+    paint_glass_card(&painter, rect, 18.0, palette, hovered, response.has_focus());
     let preview = egui::Rect::from_min_size(
         rect.min + Vec2::new(8.0, 8.0),
         Vec2::new(width - 16.0, 88.0),
     );
-    paint_preview_well(&painter, preview, 12.0, palette);
+    paint_stage_backdrop(&painter, preview, 12.0, background, palette);
     if let Some(texture) = thumbnail {
-        paint_checker(&painter, preview);
         let base = texture.size_vec2();
         let scale = fit_scale(base, preview.size() * 0.88);
         painter.image(
@@ -5098,13 +6367,13 @@ fn expression_item_card(
 }
 
 #[derive(Clone)]
-struct CharacterGroup {
+struct CharacterGroup<'a> {
     name: String,
-    variants: Vec<CharacterVariant>,
+    variants: Vec<&'a CharacterVariant>,
 }
 
-fn group_variants_by_character(variants: &[CharacterVariant]) -> Vec<CharacterGroup> {
-    let mut grouped = std::collections::BTreeMap::<String, Vec<CharacterVariant>>::new();
+fn group_variants_by_character<'a>(variants: &[&'a CharacterVariant]) -> Vec<CharacterGroup<'a>> {
+    let mut grouped = std::collections::BTreeMap::<String, Vec<&'a CharacterVariant>>::new();
     for variant in variants {
         let name = variant.character_name.trim();
         let key = if name.is_empty() {
@@ -5113,7 +6382,7 @@ fn group_variants_by_character(variants: &[CharacterVariant]) -> Vec<CharacterGr
             name
         }
         .to_string();
-        grouped.entry(key).or_default().push(variant.clone());
+        grouped.entry(key).or_default().push(*variant);
     }
     grouped
         .into_iter()
@@ -5121,7 +6390,7 @@ fn group_variants_by_character(variants: &[CharacterVariant]) -> Vec<CharacterGr
         .collect()
 }
 
-fn group_action_summary(variants: &[CharacterVariant]) -> String {
+fn group_action_summary(variants: &[&CharacterVariant]) -> String {
     let dynamic = variants
         .iter()
         .filter(|variant| variant.subtype == "dynamic_action")
@@ -5233,17 +6502,20 @@ fn variant_card(
     width: f32,
     tone: CharacterTone,
     character_name: &str,
+    selected: bool,
+    selecting: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 210.0), Sense::click());
     let painter = ui.painter_at(rect);
+    let hovered = hover_progress(ui, response.hovered(), ("variant-card", variant.id));
     paint_character_surface(
         &painter,
         rect,
         18.0,
         palette,
         tone,
-        response.hovered(),
-        response.has_focus(),
+        hovered,
+        selected || response.has_focus(),
     );
     let preview = egui::Rect::from_min_size(
         rect.min + Vec2::new(8.0, 8.0),
@@ -5306,6 +6578,33 @@ fn variant_card(
         FontId::proportional(11.0),
         palette.muted,
     );
+    if selecting || selected {
+        let check_center = egui::pos2(preview.right() - 17.0, preview.top() + 17.0);
+        if selected {
+            painter.circle_filled(check_center, 9.0, palette.accent);
+            painter.line_segment(
+                [
+                    check_center + Vec2::new(-4.0, 0.0),
+                    check_center + Vec2::new(-1.2, 3.0),
+                ],
+                Stroke::new(1.6_f32, palette.on_accent),
+            );
+            painter.line_segment(
+                [
+                    check_center + Vec2::new(-1.2, 3.0),
+                    check_center + Vec2::new(4.0, -3.0),
+                ],
+                Stroke::new(1.6_f32, palette.on_accent),
+            );
+        } else {
+            painter.circle_filled(check_center, 9.0, palette.shell_glass);
+            painter.circle_stroke(
+                check_center,
+                9.0,
+                Stroke::new(1.2_f32, palette.muted.gamma_multiply(0.8)),
+            );
+        }
+    }
     painter.text(
         egui::pos2(rect.left() + 10.0, preview.bottom() + 10.0),
         Align2::LEFT_TOP,
@@ -5347,98 +6646,21 @@ fn variant_card(
         palette.faint,
     );
     response.on_hover_text(format!(
-        "{}\n成品符号：{}\n来源：{} / {}\n单击复制符号名 · 右键打开操作菜单{}",
+        "{}\n成品符号：{}\n来源：{} / {}\n{}\n右键打开操作菜单{}",
         variant.name,
         variant.symbol_name,
         variant.action_name,
         variant.expression_name,
+        if selecting {
+            "单击切换选中 · Shift+单击连选 · Delete 移到回收站"
+        } else {
+            "单击复制符号名 · Ctrl+点击可多选"
+        },
         if variant.preview_error.is_empty() {
             String::new()
         } else {
             format!("\n错误：{}", variant.preview_error)
         }
-    ))
-}
-
-fn fla_action_card(
-    ui: &mut egui::Ui,
-    action: &FlaAction,
-    palette: Palette,
-    width: f32,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 196.0), Sense::click());
-    let painter = ui.painter_at(rect);
-    paint_glass_card(
-        &painter,
-        rect,
-        18.0,
-        palette,
-        response.hovered(),
-        response.has_focus(),
-    );
-    let preview = egui::Rect::from_min_size(
-        rect.min + Vec2::new(8.0, 8.0),
-        Vec2::new(width - 16.0, 102.0),
-    );
-    paint_preview_well(&painter, preview, 12.0, palette);
-    painter.rect_stroke(
-        preview.shrink(20.0),
-        8.0,
-        Stroke::new(1.0_f32, palette.faint.gamma_multiply(0.55)),
-        egui::StrokeKind::Inside,
-    );
-    let initial = action
-        .action_name
-        .chars()
-        .next()
-        .unwrap_or('角')
-        .to_string();
-    painter.text(
-        preview.center(),
-        Align2::CENTER_CENTER,
-        initial,
-        FontId::new(34.0, FontKind::Strong.family()),
-        palette.accent,
-    );
-    let badge = if action.subtype == "dynamic_action" {
-        "动态动作"
-    } else {
-        "静态动作"
-    };
-    let badge_rect =
-        egui::Rect::from_min_size(preview.min + Vec2::new(6.0, 6.0), Vec2::new(58.0, 20.0));
-    painter.rect_filled(badge_rect, 8.0, palette.canvas_glass);
-    painter.text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        badge,
-        FontId::proportional(11.0),
-        palette.muted,
-    );
-    painter.text(
-        egui::pos2(rect.left() + 10.0, preview.bottom() + 10.0),
-        Align2::LEFT_TOP,
-        truncate_text(&action.action_name, (width - 20.0) / 14.0),
-        FontId::new(14.0, FontKind::Strong.family()),
-        palette.text,
-    );
-    painter.text(
-        egui::pos2(rect.left() + 10.0, preview.bottom() + 36.0),
-        Align2::LEFT_TOP,
-        truncate_text(&action.symbol_name, (width - 20.0) / 11.0),
-        FontId::new(11.0, FontKind::Mono.family()),
-        palette.muted,
-    );
-    painter.text(
-        egui::pos2(rect.left() + 10.0, preview.bottom() + 58.0),
-        Align2::LEFT_TOP,
-        format!("{} 帧 · FLA 图形元件", action.frame_count),
-        FontId::proportional(11.0),
-        palette.faint,
-    );
-    response.on_hover_text(format!(
-        "{}\n符号名：{}\n单击复制符号名",
-        action.action_name, action.symbol_name
     ))
 }
 
@@ -5451,14 +6673,8 @@ fn background_card(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 232.0), Sense::click());
     let painter = ui.painter_at(rect);
-    paint_glass_card(
-        &painter,
-        rect,
-        18.0,
-        palette,
-        response.hovered(),
-        response.has_focus(),
-    );
+    let hovered = hover_progress(ui, response.hovered(), ("bg-card", asset.id));
+    paint_glass_card(&painter, rect, 18.0, palette, hovered, response.has_focus());
     let preview = egui::Rect::from_min_size(
         rect.min + Vec2::new(8.0, 8.0),
         Vec2::new(width - 16.0, 136.0),
@@ -5556,31 +6772,17 @@ fn effect_card(
     thumbnail: Option<&TextureHandle>,
     palette: Palette,
     width: f32,
+    background: StageBackground,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 232.0), Sense::click());
     let painter = ui.painter_at(rect);
-    paint_glass_card(
-        &painter,
-        rect,
-        18.0,
-        palette,
-        response.hovered(),
-        response.has_focus(),
-    );
+    let hovered = hover_progress(ui, response.hovered(), ("effect-card", effect.id));
+    paint_glass_card(&painter, rect, 18.0, palette, hovered, response.has_focus());
     let preview = egui::Rect::from_min_size(
         rect.min + Vec2::new(8.0, 8.0),
         Vec2::new(width - 16.0, 136.0),
     );
-    painter.rect_filled(
-        preview,
-        6.0,
-        if palette.dark {
-            Color32::from_rgb(20, 22, 24)
-        } else {
-            Color32::from_rgb(230, 230, 225)
-        },
-    );
-    paint_checker(&painter, preview);
+    paint_stage_backdrop(&painter, preview, 10.0, background, palette);
     if let Some(texture) = thumbnail {
         let base = texture.size_vec2();
         let scale = fit_scale(base, preview.size() * 0.9);
@@ -5672,19 +6874,42 @@ fn responsive_grid(available: f32, target_width: f32, gap: f32) -> (usize, f32) 
 
 fn paint_checker(painter: &egui::Painter, rect: egui::Rect) {
     let cell = 12.0;
-    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let visible = rect.intersect(painter.clip_rect());
+    if visible.width() <= 0.0 || visible.height() <= 0.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(visible);
     let light = Color32::from_rgb(78, 81, 84);
     let dark = Color32::from_rgb(61, 64, 67);
-    let columns = (rect.width() / cell).ceil() as usize;
-    let rows = (rect.height() / cell).ceil() as usize;
-    for y in 0..rows {
-        for x in 0..columns {
-            let tile = egui::Rect::from_min_size(
-                rect.min + Vec2::new(x as f32 * cell, y as f32 * cell),
-                Vec2::splat(cell),
-            );
-            clipped.rect_filled(tile, 0.0, if (x + y) % 2 == 0 { light } else { dark });
+    clipped.rect_filled(visible, 0.0, light);
+    // One mesh for every dark tile instead of hundreds of individual shape commands.
+    let columns = (rect.width() / cell).ceil() as i64;
+    let rows = (rect.height() / cell).ceil() as i64;
+    let first_col = (((visible.min.x - rect.min.x) / cell).floor() as i64).clamp(0, columns);
+    let last_col = (((visible.max.x - rect.min.x) / cell).ceil() as i64).clamp(0, columns);
+    let first_row = (((visible.min.y - rect.min.y) / cell).floor() as i64).clamp(0, rows);
+    let last_row = (((visible.max.y - rect.min.y) / cell).ceil() as i64).clamp(0, rows);
+    let mut mesh = egui::Mesh::default();
+    let mut has_tiles = false;
+    for row in first_row..last_row {
+        for col in first_col..last_col {
+            if (row + col) % 2 == 0 {
+                continue;
+            }
+            let min = rect.min + Vec2::new(col as f32 * cell, row as f32 * cell);
+            let max = (min + Vec2::splat(cell)).min(rect.max);
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(min, dark);
+            mesh.colored_vertex(egui::pos2(max.x, min.y), dark);
+            mesh.colored_vertex(max, dark);
+            mesh.colored_vertex(egui::pos2(min.x, max.y), dark);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+            has_tiles = true;
         }
+    }
+    if has_tiles {
+        clipped.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -5693,6 +6918,45 @@ fn fit_scale(image: Vec2, bounds: Vec2) -> f32 {
         return 1.0;
     }
     (bounds.x / image.x).min(bounds.y / image.y).max(0.01)
+}
+
+fn fit_aspect(aspect: f32, bounds: Vec2) -> Vec2 {
+    let aspect = aspect.max(0.01);
+    if bounds.x / bounds.y > aspect {
+        Vec2::new(bounds.y * aspect, bounds.y)
+    } else {
+        Vec2::new(bounds.x, bounds.x / aspect)
+    }
+}
+
+/// Paints the stage backdrop chosen in Settings for previews and effect thumbnails.
+fn paint_stage_backdrop(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    background: StageBackground,
+    palette: Palette,
+) {
+    match background {
+        StageBackground::Checker => {
+            painter.rect_filled(
+                rect,
+                radius,
+                if palette.dark {
+                    Color32::from_rgb(78, 81, 84)
+                } else {
+                    Color32::from_rgb(210, 214, 220)
+                },
+            );
+            paint_checker(painter, rect);
+        }
+        StageBackground::Dark => {
+            painter.rect_filled(rect, radius, Color32::from_rgb(20, 22, 24));
+        }
+        StageBackground::Light => {
+            painter.rect_filled(rect, radius, Color32::from_rgb(238, 238, 234));
+        }
+    }
 }
 
 // Fills the entire preview window like CSS `object-fit: cover`: aspect ratio is preserved and
@@ -5796,6 +7060,265 @@ fn format_fps(fps: f32) -> String {
 
 fn field_label(ui: &mut egui::Ui, text: &str, palette: Palette) {
     ui.label(RichText::new(text).color(palette.muted).size(12.0));
+}
+
+fn settings_section_header(ui: &mut egui::Ui, title: &str, description: &str, palette: Palette) {
+    ui.label(
+        RichText::new(title)
+            .font(FontId::new(16.0, FontKind::Strong.family()))
+            .color(palette.text),
+    );
+    ui.add_space(2.0);
+    ui.label(RichText::new(description).color(palette.muted).size(12.0));
+}
+
+fn theme_card(
+    ui: &mut egui::Ui,
+    theme: ThemeKind,
+    selected: bool,
+    palette: Palette,
+    width: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 124.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter_at(rect);
+    let hovered = hover_progress(ui, response.hovered(), ("theme-card", theme.label()));
+    paint_glass_card(&painter, rect, 18.0, palette, hovered, selected);
+
+    let preview = Palette::new(theme);
+    let swatch = egui::Rect::from_min_size(
+        rect.min + Vec2::new(12.0, 12.0),
+        Vec2::new((width - 24.0).max(0.0), 50.0),
+    );
+    painter.rect_filled(swatch, 10.0, preview.canvas);
+    painter.rect_stroke(
+        swatch.shrink(0.5),
+        9.5,
+        Stroke::new(1.0_f32, palette.glass_border),
+        egui::StrokeKind::Inside,
+    );
+    let bar = egui::Rect::from_min_size(
+        swatch.min + Vec2::new(8.0, 8.0),
+        Vec2::new((swatch.width() - 16.0).max(0.0), 20.0),
+    );
+    painter.rect_filled(bar, 7.0, preview.shell_glass);
+    let dot = egui::pos2(bar.left() + 9.0, bar.center().y);
+    painter.circle_filled(dot, 4.0, preview.accent);
+    painter.text(
+        egui::pos2(dot.x + 9.0, dot.y),
+        Align2::LEFT_CENTER,
+        "Aa",
+        FontId::new(11.0, FontKind::Strong.family()),
+        preview.text,
+    );
+    let pill = egui::Rect::from_min_size(
+        egui::pos2(bar.right() - 30.0, bar.center().y - 5.0),
+        Vec2::new(22.0, 10.0),
+    );
+    painter.rect_filled(pill, 5.0, preview.accent.gamma_multiply(0.8));
+    let card_rect = egui::Rect::from_min_size(
+        swatch.min + Vec2::new(8.0, 32.0),
+        Vec2::new((swatch.width() - 16.0).max(0.0), 10.0),
+    );
+    painter.rect_filled(card_rect, 5.0, preview.raised);
+    let line_width = (card_rect.width() * 0.32).clamp(0.0, 36.0);
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            card_rect.min + Vec2::new(6.0, 3.0),
+            Vec2::new(line_width, 4.0),
+        ),
+        2.0,
+        preview.accent,
+    );
+
+    let title_y = swatch.bottom() + 10.0;
+    painter.text(
+        egui::pos2(rect.left() + 16.0, title_y),
+        Align2::LEFT_TOP,
+        theme.label(),
+        FontId::new(14.0, FontKind::Strong.family()),
+        palette.text,
+    );
+    if selected {
+        painter.text(
+            egui::pos2(rect.right() - 16.0, title_y + 1.0),
+            Align2::RIGHT_TOP,
+            "当前",
+            FontId::new(11.0, FontKind::Strong.family()),
+            palette.accent,
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + 16.0, title_y + 24.0),
+        Align2::LEFT_TOP,
+        truncate_text(theme.description(), (width - 32.0) / 12.0),
+        FontId::proportional(11.0),
+        palette.muted,
+    );
+    response.on_hover_text(format!(
+        "切换到{}主题\n{}",
+        theme.label(),
+        theme.description()
+    ))
+}
+
+fn setting_control_row(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    title: &str,
+    description: &str,
+    control: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let mut changed = false;
+    let width = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, 46.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.set_max_width((width - 160.0).max(120.0));
+                    ui.label(RichText::new(title).color(palette.text).size(13.0));
+                    ui.label(RichText::new(description).color(palette.muted).size(11.0));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if control(ui) {
+                        changed = true;
+                    }
+                });
+            },
+        );
+    });
+    changed
+}
+
+fn setting_toggle_row(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    id_source: impl std::hash::Hash,
+    title: &str,
+    description: &str,
+    value: &mut bool,
+) -> bool {
+    setting_control_row(ui, palette, title, description, |ui| {
+        toggle_switch(ui, palette, value, id_source)
+    })
+}
+
+fn toggle_switch(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    value: &mut bool,
+    id_source: impl std::hash::Hash,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let progress = ui.ctx().animate_bool_with_time(
+        ui.id().with(("toggle", id_source)),
+        *value,
+        motion_time(ui.ctx(), 0.18),
+    );
+    let painter = ui.painter_at(rect);
+    let track = palette.raised.lerp_to_gamma(palette.accent, progress);
+    painter.rect_filled(rect, rect.height() * 0.5, track);
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        (rect.height() * 0.5 - 0.5).max(0.0),
+        Stroke::new(1.0_f32, palette.glass_border),
+        egui::StrokeKind::Inside,
+    );
+    let knob_x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), progress);
+    let knob_center = egui::pos2(knob_x, rect.center().y);
+    painter.circle_filled(
+        knob_center + Vec2::new(0.0, 1.0),
+        8.0,
+        palette.shadow.gamma_multiply(0.55),
+    );
+    painter.circle_filled(
+        knob_center,
+        8.0,
+        palette.text.lerp_to_gamma(palette.on_accent, progress),
+    );
+    if response.clicked() {
+        *value = !*value;
+        true
+    } else {
+        false
+    }
+}
+
+fn storage_usage_bar(ui: &mut egui::Ui, usage: StorageUsage, palette: Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 5.0, palette.raised);
+    let total = usage.total_bytes();
+    if total == 0 {
+        return;
+    }
+    let inner = rect.shrink(1.5);
+    let parts = [
+        (usage.blob_bytes, palette.accent),
+        (usage.variant_bytes, palette.success),
+        (usage.cache_bytes, palette.warning),
+        (usage.database_bytes, palette.muted),
+    ];
+    let clipped = painter.with_clip_rect(inner);
+    let mut x = inner.left();
+    for (bytes, color) in parts {
+        if bytes == 0 {
+            continue;
+        }
+        let width = inner.width() * bytes as f32 / total as f32;
+        let segment = egui::Rect::from_min_size(
+            egui::pos2(x, inner.top()),
+            Vec2::new(width.max(1.0), inner.height()),
+        );
+        clipped.rect_filled(segment, 0.0, color);
+        x += width;
+    }
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        4.5,
+        Stroke::new(1.0_f32, palette.glass_border),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn storage_row(ui: &mut egui::Ui, palette: Palette, label: &str, bytes: u64, swatch: Color32) {
+    let width = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                ui.painter().rect_filled(dot_rect, 3.0, swatch);
+                ui.label(RichText::new(label).color(palette.muted).size(12.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format_bytes(bytes))
+                            .color(palette.text)
+                            .size(12.0),
+                    );
+                });
+            },
+        );
+    });
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value < KIB {
+        format!("{bytes} B")
+    } else if value < KIB * KIB {
+        format!("{:.1} KB", value / KIB)
+    } else if value < KIB * KIB * KIB {
+        format!("{:.1} MB", value / (KIB * KIB))
+    } else {
+        format!("{:.2} GB", value / (KIB * KIB * KIB))
+    }
 }
 
 fn default_library_path() -> Option<PathBuf> {

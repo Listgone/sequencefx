@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -18,11 +18,45 @@ use crate::model::{
 use crate::{CoreError, Result, grouping::inspect_group};
 
 const SCHEMA_VERSION: i64 = 6;
+/// Bump when one-time schema/classification repairs in `Library::open` change so existing
+/// libraries run them once again instead of on every bridge request.
+const REPAIR_REVISION: &str = "3";
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct Library {
     root: PathBuf,
+}
+
+/// One consistent read of every list the desktop UI shows, loaded with a single connection.
+#[derive(Clone, Debug, Default)]
+pub struct LibrarySnapshot {
+    pub effects: Vec<Effect>,
+    pub trash: Vec<Effect>,
+    pub fla_projects: Vec<FlaProject>,
+    pub trashed_fla_projects: Vec<FlaProject>,
+    pub backgrounds: Vec<BackgroundAsset>,
+    pub trashed_backgrounds: Vec<BackgroundAsset>,
+    pub expression_packs: Vec<ExpressionPack>,
+    pub trashed_expression_packs: Vec<ExpressionPack>,
+    pub character_templates: Vec<CharacterTemplate>,
+    pub character_variants: Vec<CharacterVariant>,
+    pub trashed_character_variants: Vec<CharacterVariant>,
+}
+
+/// Disk usage of the managed library components, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageUsage {
+    pub blob_bytes: u64,
+    pub variant_bytes: u64,
+    pub cache_bytes: u64,
+    pub database_bytes: u64,
+}
+
+impl StorageUsage {
+    pub fn total_bytes(self) -> u64 {
+        self.blob_bytes + self.variant_bytes + self.cache_bytes + self.database_bytes
+    }
 }
 
 impl Library {
@@ -35,6 +69,42 @@ impl Library {
         fs::create_dir_all(root.join(".sfx").join("staging"))?;
         let library = Self { root };
         let conn = library.connect()?;
+        // Hot path: the Animate bridge opens the library for every short poll. Once the
+        // schema is current, skip DDL and one-time repairs; only the cheap classification
+        // sweep (which users may also trigger by editing the database) runs each time.
+        let existing = {
+            let has_meta: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_meta {
+                conn.query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            } else {
+                None
+            }
+        };
+        if existing.as_deref() == Some("6") {
+            let revision = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'repair_revision'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if revision.as_deref() != Some(REPAIR_REVISION) {
+                ensure_character_sync_columns(&conn)?;
+                repair_variant_subtypes(&conn)?;
+                set_meta(&conn, "repair_revision", REPAIR_REVISION)?;
+            }
+            repair_expression_classifications(&conn)?;
+            return Ok(library);
+        }
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -153,6 +223,7 @@ impl Library {
                 placeholder_height REAL NOT NULL DEFAULT 0,
                 placeholder_center_x REAL NOT NULL DEFAULT 0,
                 placeholder_center_y REAL NOT NULL DEFAULT 0,
+                auto_orient_expressions INTEGER NOT NULL DEFAULT 1,
                 mirror_expression INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -206,7 +277,7 @@ impl Library {
             )
             .optional()?;
         match existing.as_deref() {
-            Some(version) if version == SCHEMA_VERSION.to_string() => {}
+            Some("6") => {}
             Some("1") => {
                 conn.execute_batch(
                     "
@@ -257,6 +328,7 @@ impl Library {
         conn.execute("UPDATE meta SET value='6' WHERE key='schema_version'", [])?;
         repair_expression_classifications(&conn)?;
         repair_variant_subtypes(&conn)?;
+        set_meta(&conn, "repair_revision", REPAIR_REVISION)?;
         Ok(library)
     }
 
@@ -303,24 +375,25 @@ impl Library {
 
     fn list(&self, deleted: bool) -> Result<Vec<Effect>> {
         let conn = self.connect()?;
-        let sql = if deleted {
-            "SELECT id, name, fps, width, height, frame_count, format, content_hash, tags, notes,
-                    favorite, category, subtype, group_name, created_at, updated_at, deleted_at
-             FROM effects WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
-        } else {
-            "SELECT id, name, fps, width, height, frame_count, format, content_hash, tags, notes,
-                    favorite, category, subtype, group_name, created_at, updated_at, deleted_at
-             FROM effects WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC"
-        };
-        let mut statement = conn.prepare(sql)?;
-        let rows = statement.query_map([], map_effect_row)?;
-        let mut effects = Vec::new();
-        for row in rows {
-            let mut effect = row?;
-            effect.frames = frames_for(&conn, effect.id)?;
-            effects.push(effect);
-        }
-        Ok(effects)
+        load_effects(&conn, deleted)
+    }
+
+    /// Loads every catalog list from a single SQLite connection for UI refreshes.
+    pub fn snapshot(&self) -> Result<LibrarySnapshot> {
+        let conn = self.connect()?;
+        Ok(LibrarySnapshot {
+            effects: load_effects(&conn, false)?,
+            trash: load_effects(&conn, true)?,
+            fla_projects: load_fla_projects(&conn, false)?,
+            trashed_fla_projects: load_fla_projects(&conn, true)?,
+            backgrounds: load_backgrounds(&conn, false)?,
+            trashed_backgrounds: load_backgrounds(&conn, true)?,
+            expression_packs: load_expression_packs(&conn, false)?,
+            trashed_expression_packs: load_expression_packs(&conn, true)?,
+            character_templates: load_character_templates(&conn)?,
+            character_variants: load_character_variants(&conn, false)?,
+            trashed_character_variants: load_character_variants(&conn, true)?,
+        })
     }
 
     pub fn get_effect(&self, id: i64) -> Result<Effect> {
@@ -587,17 +660,32 @@ impl Library {
 
     /// Permanently removes a catalog entry and then any blobs no longer referenced.
     pub fn purge_effect(&self, id: i64) -> Result<()> {
-        let _ = self.get_effect(id)?;
+        if self.purge_effects(&[id])? == 0 {
+            return Err(CoreError::EffectNotFound);
+        }
+        Ok(())
+    }
+
+    /// Permanently removes several effects in one transaction and scans blob storage once.
+    pub fn purge_effects(&self, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let mut conn = self.connect()?;
         let transaction = conn.transaction()?;
-        let hashes = {
-            let mut statement = transaction
-                .prepare("SELECT DISTINCT blob_hash FROM effect_frames WHERE effect_id=?1")?;
-            statement
-                .query_map([id], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        transaction.execute("DELETE FROM effects WHERE id=?1", [id])?;
+        let mut hashes = BTreeSet::new();
+        let mut removed = 0usize;
+        for id in ids {
+            {
+                let mut statement = transaction
+                    .prepare("SELECT DISTINCT blob_hash FROM effect_frames WHERE effect_id=?1")?;
+                let found = statement
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                hashes.extend(found);
+            }
+            removed += transaction.execute("DELETE FROM effects WHERE id=?1", [id])?;
+        }
         for hash in hashes {
             let referenced: i64 = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM effect_frames WHERE blob_hash=?1)",
@@ -609,8 +697,10 @@ impl Library {
             }
         }
         transaction.commit()?;
-        self.remove_unreferenced_blob_files()?;
-        Ok(())
+        if removed > 0 {
+            self.remove_unreferenced_blob_files()?;
+        }
+        Ok(removed)
     }
 
     pub fn empty_trash(&self) -> Result<usize> {
@@ -619,10 +709,7 @@ impl Library {
             .into_iter()
             .map(|effect| effect.id)
             .collect::<Vec<_>>();
-        let mut count = ids.len();
-        for id in &ids {
-            self.purge_effect(*id)?;
-        }
+        let mut count = self.purge_effects(&ids)?;
         for project in self.list_trashed_fla_projects()? {
             self.purge_fla_project(project.id)?;
             count += 1;
@@ -722,6 +809,11 @@ impl Library {
     /// Thumbnails live under the regenerable cache and never alter source frames.
     pub fn thumbnail_data_url(&self, id: i64, max_side: u32) -> Result<String> {
         let effect = self.get_effect(id)?;
+        self.effect_thumbnail_data_url(&effect, max_side)
+    }
+
+    /// Same as [`Self::thumbnail_data_url`] for an already-loaded effect, avoiding a second query.
+    pub fn effect_thumbnail_data_url(&self, effect: &Effect, max_side: u32) -> Result<String> {
         if effect.deleted_at.is_some() {
             return Err(CoreError::EffectNotFound);
         }
@@ -825,20 +917,7 @@ impl Library {
 
     fn list_fla_projects_internal(&self, deleted: bool) -> Result<Vec<FlaProject>> {
         let conn = self.connect()?;
-        let sql = if deleted {
-            "SELECT id FROM fla_projects WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
-        } else {
-            "SELECT id FROM fla_projects WHERE deleted_at IS NULL ORDER BY indexed_at DESC, id DESC"
-        };
-        let ids = {
-            let mut statement = conn.prepare(sql)?;
-            statement
-                .query_map([], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        ids.into_iter()
-            .map(|id| self.get_fla_project_internal(id))
-            .collect()
+        load_fla_projects(&conn, deleted)
     }
 
     fn get_fla_project_internal(&self, id: i64) -> Result<FlaProject> {
@@ -848,19 +927,7 @@ impl Library {
                 "SELECT id, path, name, character_name, file_size, modified_at, indexed_at, deleted_at
                  FROM fla_projects WHERE id=?1",
                 [id],
-                |row| {
-                    Ok(FlaProject {
-                        id: row.get(0)?,
-                        path: PathBuf::from(row.get::<_, String>(1)?),
-                        name: row.get(2)?,
-                        character_name: row.get(3)?,
-                        file_size: row.get::<_, i64>(4)?.max(0) as u64,
-                        modified_at: row.get(5)?,
-                        indexed_at: row.get(6)?,
-                        deleted_at: row.get(7)?,
-                        actions: Vec::new(),
-                    })
-                },
+                map_fla_project_row,
             )
             .optional()?
             .ok_or(CoreError::EffectNotFound)?;
@@ -869,16 +936,7 @@ impl Library {
              FROM fla_actions WHERE project_id=?1 ORDER BY ordinal, id",
         )?;
         project.actions = statement
-            .query_map([id], |row| {
-                Ok(FlaAction {
-                    id: row.get(0)?,
-                    project_id: row.get(1)?,
-                    symbol_name: row.get(2)?,
-                    action_name: row.get(3)?,
-                    subtype: row.get(4)?,
-                    frame_count: row.get::<_, i64>(5)?.max(0) as u32,
-                })
-            })?
+            .query_map([id], map_fla_action_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(project)
     }
@@ -981,70 +1039,12 @@ impl Library {
 
     fn list_expression_packs_internal(&self, deleted: bool) -> Result<Vec<ExpressionPack>> {
         let conn = self.connect()?;
-        let sql = if deleted {
-            "SELECT id FROM expression_packs WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
-        } else {
-            "SELECT id FROM expression_packs WHERE deleted_at IS NULL ORDER BY indexed_at DESC, id DESC"
-        };
-        let ids = {
-            let mut statement = conn.prepare(sql)?;
-            statement
-                .query_map([], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        ids.into_iter()
-            .map(|id| self.get_expression_pack_internal(id))
-            .collect()
+        load_expression_packs(&conn, deleted)
     }
 
     fn get_expression_pack_internal(&self, id: i64) -> Result<ExpressionPack> {
         let conn = self.connect()?;
-        let mut pack = conn
-            .query_row(
-                "SELECT id, path, name, file_size, modified_at, indexed_at, deleted_at
-                 FROM expression_packs WHERE id=?1",
-                [id],
-                |row| {
-                    Ok(ExpressionPack {
-                        id: row.get(0)?,
-                        path: PathBuf::from(row.get::<_, String>(1)?),
-                        name: row.get(2)?,
-                        file_size: row.get::<_, i64>(3)?.max(0) as u64,
-                        modified_at: row.get(4)?,
-                        indexed_at: row.get(5)?,
-                        deleted_at: row.get(6)?,
-                        items: Vec::new(),
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(CoreError::EffectNotFound)?;
-        let mut statement = conn.prepare(
-            "SELECT id, pack_id, symbol_name, display_name, subtype, frame_count, suggested,
-                    preview_status, preview_frame_count, preview_width, preview_height,
-                    preview_fps, preview_error
-             FROM expression_items WHERE pack_id=?1 ORDER BY ordinal, id",
-        )?;
-        pack.items = statement
-            .query_map([id], |row| {
-                Ok(ExpressionItem {
-                    id: row.get(0)?,
-                    pack_id: row.get(1)?,
-                    symbol_name: row.get(2)?,
-                    display_name: row.get(3)?,
-                    subtype: row.get(4)?,
-                    frame_count: row.get::<_, i64>(5)?.max(0) as u32,
-                    suggested: row.get::<_, i64>(6)? != 0,
-                    preview_status: row.get(7)?,
-                    preview_frame_count: row.get::<_, i64>(8)?.max(0) as u32,
-                    preview_width: row.get::<_, i64>(9)?.max(0) as u32,
-                    preview_height: row.get::<_, i64>(10)?.max(0) as u32,
-                    preview_fps: row.get(11)?,
-                    preview_error: row.get(12)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(pack)
+        get_expression_pack_on(&conn, id)
     }
 
     pub fn move_expression_pack_to_trash(&self, id: i64) -> Result<()> {
@@ -1136,29 +1136,7 @@ impl Library {
 
     fn list_backgrounds_internal(&self, deleted: bool) -> Result<Vec<BackgroundAsset>> {
         let conn = self.connect()?;
-        let sql = if deleted {
-            "SELECT id, path, name, subtype, group_name, favorite, notes, created_at, updated_at, deleted_at
-             FROM background_assets WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
-        } else {
-            "SELECT id, path, name, subtype, group_name, favorite, notes, created_at, updated_at, deleted_at
-             FROM background_assets WHERE deleted_at IS NULL ORDER BY group_name, name, id"
-        };
-        let mut statement = conn.prepare(sql)?;
-        let rows = statement.query_map([], |row| {
-            Ok(BackgroundAsset {
-                id: row.get(0)?,
-                path: PathBuf::from(row.get::<_, String>(1)?),
-                name: row.get(2)?,
-                subtype: row.get(3)?,
-                group_name: row.get(4)?,
-                favorite: row.get::<_, i64>(5)? != 0,
-                notes: row.get(6)?,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-                deleted_at: row.get(9)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        load_backgrounds(&conn, deleted)
     }
 
     pub fn update_background(&self, id: i64, patch: BackgroundPatch) -> Result<()> {
@@ -1454,19 +1432,7 @@ impl Library {
 
     pub fn list_character_templates(&self) -> Result<Vec<CharacterTemplate>> {
         let conn = self.connect()?;
-        let ids = {
-            let mut statement = conn.prepare(
-                "SELECT template.id FROM character_templates template
-                 JOIN fla_projects project ON project.id=template.project_id
-                 WHERE project.deleted_at IS NULL ORDER BY template.id DESC",
-            )?;
-            statement
-                .query_map([], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        ids.into_iter()
-            .map(|id| self.get_character_template_internal(id))
-            .collect()
+        load_character_templates(&conn)
     }
 
     /// Renames a reusable master and synchronizes the visible names and role groups of every
@@ -1533,7 +1499,8 @@ impl Library {
     /// master. Existing managed FLA files remain unchanged until explicitly regenerated.
     pub fn set_character_template_mirror(&self, template_id: i64, mirror: bool) -> Result<()> {
         let changed = self.connect()?.execute(
-            "UPDATE character_templates SET mirror_expression=?1 WHERE id=?2",
+            "UPDATE character_templates SET auto_orient_expressions=0, mirror_expression=?1
+             WHERE id=?2",
             params![mirror as i64, template_id],
         )?;
         if changed == 0 {
@@ -1542,34 +1509,151 @@ impl Library {
         Ok(())
     }
 
+    /// Selects automatic orientation comparison, forced forward, or forced horizontal mirror.
+    pub fn set_character_template_orientation(
+        &self,
+        template_id: i64,
+        auto_orient: bool,
+        mirror: bool,
+    ) -> Result<()> {
+        let changed = self.connect()?.execute(
+            "UPDATE character_templates
+             SET auto_orient_expressions=?1, mirror_expression=?2 WHERE id=?3",
+            params![auto_orient as i64, mirror as i64, template_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::EffectNotFound);
+        }
+        Ok(())
+    }
+
+    /// Rebuilds only the variants already generated from this master, so an orientation change
+    /// is reflected in the role library without introducing unrelated expressions.
+    pub fn rebuild_character_template_variants(&self, template_id: i64) -> Result<usize> {
+        let template = self.get_character_template_internal(template_id)?;
+        let mut conn = self.connect()?;
+        let rows = {
+            let mut statement = conn.prepare(
+                "SELECT id, preview_status FROM character_variants
+                 WHERE template_id=?1 AND deleted_at IS NULL ORDER BY id",
+            )?;
+            statement
+                .query_map([template_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let transaction = conn.transaction()?;
+        let timestamp = now_ms();
+        if template.placeholder_width <= 0.0 || template.placeholder_height <= 0.0 {
+            transaction.execute(
+                "INSERT INTO animate_tasks(kind, target_id, source_path, status, error, created_at, updated_at)
+                 VALUES('template_calibrate', ?1, ?2, 'queued', '', ?3, ?3)
+                 ON CONFLICT(kind, target_id) DO UPDATE SET status='queued', error='',
+                    updated_at=excluded.updated_at
+                 WHERE animate_tasks.status!='rendering'",
+                params![
+                    template.id,
+                    template.source_path.to_string_lossy(),
+                    timestamp
+                ],
+            )?;
+        }
+        let mut queued = 0usize;
+        for (variant_id, preview_status) in rows {
+            if matches!(preview_status.as_str(), "queued" | "rendering") {
+                continue;
+            }
+            transaction.execute(
+                "UPDATE character_variants SET preview_status='queued', preview_error='',
+                    updated_at=?1 WHERE id=?2",
+                params![timestamp, variant_id],
+            )?;
+            transaction.execute(
+                "INSERT INTO animate_tasks(kind, target_id, source_path, status, error, created_at, updated_at)
+                 VALUES('variant_generate', ?1, ?2, 'queued', '', ?3, ?3)
+                 ON CONFLICT(kind, target_id) DO UPDATE SET source_path=excluded.source_path,
+                    status='queued', error='', payload='', updated_at=excluded.updated_at",
+                params![
+                    variant_id,
+                    template.source_path.to_string_lossy(),
+                    timestamp
+                ],
+            )?;
+            queued += 1;
+        }
+        transaction.commit()?;
+        Ok(queued)
+    }
+
+    /// Rechecks ready products whose master is in automatic orientation mode. Only variants
+    /// whose stored mirror flag disagrees with the conservative visual comparison are rebuilt.
+    pub fn reconcile_auto_oriented_variants(&self) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let rows = {
+            let mut statement = conn.prepare(
+                "SELECT variant.id, variant.template_id, variant.expression_item_id,
+                        variant.mirror_expression, template.source_path
+                 FROM character_variants variant
+                 JOIN character_templates template ON template.id=variant.template_id
+                 WHERE template.auto_orient_expressions=1
+                    AND variant.deleted_at IS NULL
+                    AND variant.expression_item_id IS NOT NULL
+                    AND variant.preview_status='ready'
+                 ORDER BY variant.id",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)? != 0,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let transaction = conn.transaction()?;
+        let timestamp = now_ms();
+        let mut queued = 0usize;
+        for (variant_id, template_id, item_id, stored_mirror, source_path) in rows {
+            let expected =
+                auto_mirror_expression(&self.sfx_dir(), template_id, item_id).unwrap_or(false);
+            if expected == stored_mirror {
+                continue;
+            }
+            transaction.execute(
+                "UPDATE character_variants SET preview_status='queued', preview_error='',
+                    mirror_expression=?1, updated_at=?2 WHERE id=?3",
+                params![expected as i64, timestamp, variant_id],
+            )?;
+            transaction.execute(
+                "INSERT INTO animate_tasks(kind, target_id, source_path, status, error, created_at, updated_at)
+                 VALUES('variant_generate', ?1, ?2, 'queued', '', ?3, ?3)
+                 ON CONFLICT(kind, target_id) DO UPDATE SET source_path=excluded.source_path,
+                    status='queued', error='', payload='', updated_at=excluded.updated_at",
+                params![variant_id, source_path, timestamp],
+            )?;
+            queued += 1;
+        }
+        transaction.commit()?;
+        Ok(queued)
+    }
+
     fn get_character_template_internal(&self, id: i64) -> Result<CharacterTemplate> {
         let conn = self.connect()?;
         conn.query_row(
             "SELECT id, project_id, name, source_path, action_symbol, placeholder_symbol,
                     frame_count, keyframes_json, created_at, placeholder_width,
                     placeholder_height, placeholder_center_x, placeholder_center_y,
-                    mirror_expression
+                    auto_orient_expressions, mirror_expression
              FROM character_templates WHERE id=?1",
             [id],
-            |row| {
-                let keyframes_json: String = row.get(7)?;
-                Ok(CharacterTemplate {
-                    id: row.get(0)?,
-                    project_id: row.get(1)?,
-                    name: row.get(2)?,
-                    source_path: PathBuf::from(row.get::<_, String>(3)?),
-                    action_symbol: row.get(4)?,
-                    placeholder_symbol: row.get(5)?,
-                    frame_count: row.get::<_, i64>(6)?.max(0) as u32,
-                    keyframes: serde_json::from_str(&keyframes_json).unwrap_or_default(),
-                    created_at: row.get(8)?,
-                    placeholder_width: row.get::<_, f64>(9)? as f32,
-                    placeholder_height: row.get::<_, f64>(10)? as f32,
-                    placeholder_center_x: row.get::<_, f64>(11)? as f32,
-                    placeholder_center_y: row.get::<_, f64>(12)? as f32,
-                    mirror_expression: row.get::<_, i64>(13)? != 0,
-                })
-            },
+            map_character_template_row,
         )
         .optional()?
         .ok_or(CoreError::EffectNotFound)
@@ -1579,7 +1663,7 @@ impl Library {
     pub fn queue_character_variants(&self, template_id: i64, pack_id: i64) -> Result<usize> {
         let template = self.get_character_template_internal(template_id)?;
         let conn = self.connect()?;
-        let pack: String = conn
+        let _pack_name: String = conn
             .query_row(
                 "SELECT name FROM expression_packs WHERE id=?1 AND deleted_at IS NULL",
                 [pack_id],
@@ -1616,6 +1700,7 @@ impl Library {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let (character, action_name) = template_display_parts(&template.name, &source_action_name);
+        let initial_mirror = !template.auto_orient_expressions && template.mirror_expression;
         let mut conn = conn;
         if items.is_empty() {
             return Err(CoreError::Fla(
@@ -1678,7 +1763,7 @@ impl Library {
                 transaction.execute(
                     "UPDATE character_variants SET preview_status='queued', preview_error='',
                         deleted_at=NULL, mirror_expression=?1, updated_at=?2 WHERE id=?3",
-                    params![template.mirror_expression as i64, timestamp, existing_id],
+                    params![initial_mirror as i64, timestamp, existing_id],
                 )?;
                 transaction.execute(
                     "INSERT INTO animate_tasks(kind, target_id, source_path, status, error, created_at, updated_at)
@@ -1712,7 +1797,7 @@ impl Library {
                     symbol_name,
                     template.frame_count as i64,
                     action_subtype,
-                    template.mirror_expression as i64,
+                    initial_mirror as i64,
                     timestamp
                 ],
             )?;
@@ -1740,7 +1825,6 @@ impl Library {
             queued += 1;
         }
         transaction.commit()?;
-        let _ = pack;
         Ok(queued)
     }
 
@@ -1774,7 +1858,7 @@ impl Library {
                 continue;
             }
             let metadata = fs::metadata(&path)?;
-            let modified_at = file_modified_ms(&path)?;
+            let modified_at = metadata_modified_ms(&metadata);
             let size = metadata.len();
             if recorded_modified_at == 0 && recorded_size == 0 && preview_status == "ready" {
                 // First scan after upgrading an older library: existing cache is the baseline.
@@ -1826,21 +1910,7 @@ impl Library {
 
     fn list_character_variants_internal(&self, deleted: bool) -> Result<Vec<CharacterVariant>> {
         let conn = self.connect()?;
-        let sql = if deleted {
-            "SELECT id FROM character_variants WHERE deleted_at IS NOT NULL
-             ORDER BY deleted_at DESC, id DESC"
-        } else {
-            "SELECT id FROM character_variants WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC"
-        };
-        let ids = {
-            let mut statement = conn.prepare(sql)?;
-            statement
-                .query_map([], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        ids.into_iter()
-            .map(|id| self.get_character_variant_internal(id))
-            .collect()
+        load_character_variants(&conn, deleted)
     }
 
     fn get_character_variant_internal(&self, id: i64) -> Result<CharacterVariant> {
@@ -1853,50 +1923,40 @@ impl Library {
                     mirror_expression, output_modified_at, output_size
              FROM character_variants WHERE id=?1",
             [id],
-            |row| {
-                Ok(CharacterVariant {
-                    id: row.get(0)?,
-                    template_id: row.get(1)?,
-                    expression_item_id: row.get(2)?,
-                    name: row.get(3)?,
-                    character_name: row.get(4)?,
-                    action_name: row.get(5)?,
-                    expression_name: row.get(6)?,
-                    expression_symbol: row.get(7)?,
-                    symbol_name: row.get(8)?,
-                    output_path: PathBuf::from(row.get::<_, String>(9)?),
-                    frame_count: row.get::<_, i64>(10)?.max(0) as u32,
-                    subtype: row.get(11)?,
-                    preview_status: row.get(12)?,
-                    preview_frame_count: row.get::<_, i64>(13)?.max(0) as u32,
-                    preview_width: row.get::<_, i64>(14)?.max(0) as u32,
-                    preview_height: row.get::<_, i64>(15)?.max(0) as u32,
-                    preview_fps: row.get(16)?,
-                    preview_error: row.get(17)?,
-                    mirror_expression: row.get::<_, i64>(21)? != 0,
-                    output_modified_at: row.get(22)?,
-                    output_size: row.get::<_, i64>(23)?.max(0) as u64,
-                    created_at: row.get(18)?,
-                    updated_at: row.get(19)?,
-                    deleted_at: row.get(20)?,
-                })
-            },
+            map_character_variant_row,
         )
         .optional()?
         .ok_or(CoreError::EffectNotFound)
     }
 
     pub fn move_character_variant_to_trash(&self, id: i64) -> Result<()> {
-        let conn = self.connect()?;
-        let changed = conn.execute(
-            "UPDATE character_variants SET deleted_at=?1, updated_at=?1
-             WHERE id=?2 AND deleted_at IS NULL",
-            params![now_ms(), id],
-        )?;
-        if changed == 0 {
+        if self.move_character_variants_to_trash(&[id])? == 0 {
             return Err(CoreError::EffectNotFound);
         }
         Ok(())
+    }
+
+    /// Moves several finished variants to the recoverable trash in one transaction.
+    /// Returns the number of rows that changed; already-trashed or missing ids are skipped.
+    pub fn move_character_variants_to_trash(&self, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        let timestamp = now_ms();
+        let mut moved = 0usize;
+        {
+            let mut statement = transaction.prepare(
+                "UPDATE character_variants SET deleted_at=?1, updated_at=?1
+                 WHERE id=?2 AND deleted_at IS NULL",
+            )?;
+            for id in ids {
+                moved += statement.execute(params![timestamp, id])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(moved)
     }
 
     pub fn restore_character_variant(&self, id: i64) -> Result<()> {
@@ -2049,23 +2109,38 @@ impl Library {
                             ))
                         },
                     )?;
-                let (action_symbol, placeholder_symbol, keyframes, mirror_expression) = transaction
-                    .query_row(
-                        "SELECT template.action_symbol, template.placeholder_symbol,
-                            template.keyframes_json, template.mirror_expression
+                let (
+                    action_symbol,
+                    placeholder_symbol,
+                    keyframes,
+                    auto_orient,
+                    stored_mirror,
+                    template_id,
+                ) = transaction.query_row(
+                    "SELECT template.action_symbol, template.placeholder_symbol,
+                            template.keyframes_json, template.auto_orient_expressions,
+                            template.mirror_expression, variant.template_id
                      FROM character_variants variant
                      JOIN character_templates template ON template.id=variant.template_id
                      WHERE variant.id=?1",
-                        [target_id],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, i64>(3)? != 0,
-                            ))
-                        },
-                    )?;
+                    [target_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)? != 0,
+                            row.get::<_, i64>(4)? != 0,
+                            row.get::<_, i64>(5)?,
+                        ))
+                    },
+                )?;
+                let mirror_expression = if auto_orient {
+                    auto_mirror_expression(&self.sfx_dir(), template_id, expression_item)
+                        .unwrap_or(false)
+                } else {
+                    stored_mirror
+                };
                 let keyframes: Vec<CompositionKeyframe> =
                     serde_json::from_str(&keyframes).unwrap_or_default();
                 let placements = keyframes
@@ -2085,7 +2160,6 @@ impl Library {
                 if let Some(parent) = Path::new(&output_path).parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let _ = expression_item;
                 let (expression_width, expression_height, expression_center_x, expression_center_y) =
                     transaction.query_row(
                         "SELECT preview_width, preview_height, preview_center_x, preview_center_y
@@ -2265,12 +2339,6 @@ impl Library {
             return Ok(());
         }
 
-        let task = conn.query_row(
-            "SELECT source_path FROM animate_tasks WHERE id=?1",
-            [task_id],
-            |row| row.get::<_, String>(0),
-        )?;
-        let _ = task;
         let output_directory = self
             .sfx_dir()
             .join("staging")
@@ -2328,7 +2396,7 @@ impl Library {
             }
             "expression_preview" | "variant_preview" | "template_calibrate" => {
                 let fps = 24.0f32;
-                match self.import_rendered_frames(&kind, target_id, &output_directory, fps) {
+                match self.import_rendered_frames(&kind, target_id, &output_directory) {
                     Ok((count, width, height, center_x, center_y)) => {
                         if kind == "expression_preview" {
                             conn.execute(
@@ -2345,6 +2413,12 @@ impl Library {
                                     preview_fps=?4, preview_error='', updated_at=?5 WHERE id=?6",
                                 params![count, width, height, fps, timestamp, target_id],
                             )?;
+                            let output_path: String = conn.query_row(
+                                "SELECT output_path FROM character_variants WHERE id=?1",
+                                [target_id],
+                                |row| row.get(0),
+                            )?;
+                            record_variant_output(&conn, target_id, Path::new(&output_path))?;
                         } else {
                             conn.execute(
                                 "UPDATE character_templates SET placeholder_width=?1,
@@ -2401,7 +2475,6 @@ impl Library {
         kind: &str,
         target_id: i64,
         output_directory: &Path,
-        fps: f32,
     ) -> Result<(u32, u32, u32, f32, f32)> {
         let mut sources = collect_preview_files(output_directory)
             .map_err(|_| CoreError::Fla("Animate 没有返回可用的 PNG 帧。".into()))?;
@@ -2448,9 +2521,8 @@ impl Library {
             fs::remove_dir_all(&final_directory)?;
         }
         fs::create_dir_all(&final_directory)?;
-        let source_count = images.len();
         let mut written = 0usize;
-        for (index, image) in images.into_iter().enumerate() {
+        for image in images {
             if image.width() < right || image.height() < bottom {
                 continue;
             }
@@ -2460,21 +2532,12 @@ impl Library {
                 .save_with_format(&destination, image::ImageFormat::Png)
                 .map_err(|error| CoreError::Image(format!("{}：{error}", destination.display())))?;
             written += 1;
-            let _ = index;
         }
         if written == 0 {
             return Err(CoreError::Fla(
                 "Animate 导出的透明帧无法写入预览缓存。".into(),
             ));
         }
-        let _ = source_count;
-        // Keep the frame rate in sync with the source document when Animate supplied one.
-        let fps = if fps.is_finite() && fps > 0.0 {
-            fps
-        } else {
-            24.0
-        };
-        let _ = fps;
         Ok((
             written as u32,
             width,
@@ -2492,6 +2555,39 @@ impl Library {
             fs::remove_dir_all(directory)?;
         }
         Ok(())
+    }
+
+    /// Measures the managed library components on disk.
+    pub fn storage_usage(&self) -> Result<StorageUsage> {
+        let sfx = self.sfx_dir();
+        let database = sfx.join("library.sqlite3");
+        let mut database_bytes = file_size(&database);
+        for suffix in ["-wal", "-shm"] {
+            let mut path = database.clone().into_os_string();
+            path.push(suffix);
+            database_bytes += file_size(Path::new(&path));
+        }
+        Ok(StorageUsage {
+            blob_bytes: directory_size(&sfx.join("blobs")),
+            variant_bytes: directory_size(&sfx.join("variants")),
+            cache_bytes: directory_size(&sfx.join("cache")),
+            database_bytes,
+        })
+    }
+
+    /// Removes regenerable thumbnail and Animate materialization caches. Preview caches that
+    /// require Animate to rebuild are kept. Returns the number of bytes freed.
+    pub fn clear_thumbnail_cache(&self) -> Result<u64> {
+        let cache = self.sfx_dir().join("cache");
+        let mut freed = 0u64;
+        for name in ["thumbnails", "animate"] {
+            let directory = cache.join(name);
+            if directory.exists() {
+                freed += directory_size(&directory);
+                fs::remove_dir_all(&directory)?;
+            }
+        }
+        Ok(freed)
     }
 }
 
@@ -2512,6 +2608,15 @@ fn collect_preview_files(directory: &Path) -> Result<Vec<PathBuf>> {
         .collect::<Vec<_>>();
     files.sort();
     Ok(files)
+}
+
+fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
 }
 
 fn repair_expression_classifications(conn: &Connection) -> Result<()> {
@@ -2543,6 +2648,11 @@ fn repair_expression_classifications(conn: &Connection) -> Result<()> {
 
 fn ensure_character_sync_columns(conn: &Connection) -> Result<()> {
     for (table, column, declaration) in [
+        (
+            "character_templates",
+            "auto_orient_expressions",
+            "INTEGER NOT NULL DEFAULT 1",
+        ),
         (
             "character_templates",
             "mirror_expression",
@@ -2720,41 +2830,62 @@ fn compact_number(value: f64) -> String {
     }
 }
 
-fn file_modified_ms(path: &Path) -> Result<i64> {
-    Ok(fs::metadata(path)?
+fn metadata_modified_ms(metadata: &fs::Metadata) -> i64 {
+    metadata
         .modified()
         .ok()
         .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
         .map(|value| value.as_millis() as i64)
-        .unwrap_or(0))
+        .unwrap_or(0)
 }
 
 fn record_variant_output(conn: &Connection, variant_id: i64, path: &Path) -> Result<()> {
     let metadata = fs::metadata(path)?;
     conn.execute(
         "UPDATE character_variants SET output_modified_at=?1, output_size=?2 WHERE id=?3",
-        params![file_modified_ms(path)?, metadata.len() as i64, variant_id],
+        params![
+            metadata_modified_ms(&metadata),
+            metadata.len() as i64,
+            variant_id
+        ],
     )?;
     Ok(())
 }
 
+/// Scans rows as raw RGBA chunks instead of per-pixel iterators; preview canvases are often
+/// 1000+ px squares, so this runs for every exported proxy frame.
 fn opaque_bounds(image: &image::RgbaImage) -> Option<(u32, u32, u32, u32)> {
-    let mut bounds: Option<(u32, u32, u32, u32)> = None;
-    for (x, y, pixel) in image.enumerate_pixels() {
-        if pixel[3] <= 8 {
-            continue;
-        }
-        bounds = Some(match bounds {
-            None => (x, y, x + 1, y + 1),
-            Some(old) => (
-                old.0.min(x),
-                old.1.min(y),
-                old.2.max(x + 1),
-                old.3.max(y + 1),
-            ),
-        });
+    let width = image.width() as usize;
+    if width == 0 || image.height() == 0 {
+        return None;
     }
-    bounds
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for (y, row) in image.as_raw().chunks_exact(width * 4).enumerate() {
+        let mut row_left: Option<u32> = None;
+        let mut row_right = 0u32;
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            if pixel[3] > 8 {
+                let x = x as u32;
+                if row_left.is_none() {
+                    row_left = Some(x);
+                }
+                row_right = x;
+            }
+        }
+        if let Some(left) = row_left {
+            found = true;
+            min_x = min_x.min(left);
+            max_x = max_x.max(row_right + 1);
+            let y = y as u32;
+            min_y = min_y.min(y);
+            max_y = max_y.max(y + 1);
+        }
+    }
+    found.then_some((min_x, min_y, max_x, max_y))
 }
 
 fn map_effect_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Effect> {
@@ -2803,6 +2934,362 @@ fn frames_for(conn: &Connection, effect_id: i64) -> Result<Vec<FrameInfo>> {
     Ok(frames)
 }
 
+fn load_effects(conn: &Connection, deleted: bool) -> Result<Vec<Effect>> {
+    let effect_sql = if deleted {
+        "SELECT id, name, fps, width, height, frame_count, format, content_hash, tags, notes,
+                favorite, category, subtype, group_name, created_at, updated_at, deleted_at
+         FROM effects WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
+    } else {
+        "SELECT id, name, fps, width, height, frame_count, format, content_hash, tags, notes,
+                favorite, category, subtype, group_name, created_at, updated_at, deleted_at
+         FROM effects WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC"
+    };
+    let mut statement = conn.prepare(effect_sql)?;
+    let mut effects = statement
+        .query_map([], map_effect_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let frame_sql = if deleted {
+        "SELECT f.effect_id, f.position, f.original_name, f.extension, f.width, f.height,
+                f.byte_size, f.blob_hash
+         FROM effect_frames f JOIN effects e ON e.id=f.effect_id
+         WHERE e.deleted_at IS NOT NULL ORDER BY f.effect_id, f.position"
+    } else {
+        "SELECT f.effect_id, f.position, f.original_name, f.extension, f.width, f.height,
+                f.byte_size, f.blob_hash
+         FROM effect_frames f JOIN effects e ON e.id=f.effect_id
+         WHERE e.deleted_at IS NULL ORDER BY f.effect_id, f.position"
+    };
+    let mut statement = conn.prepare(frame_sql)?;
+    let mut frames = HashMap::<i64, Vec<FrameInfo>>::new();
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            FrameInfo {
+                position: row.get::<_, i64>(1)?.max(0) as usize,
+                original_name: row.get(2)?,
+                extension: row.get(3)?,
+                width: row.get(4)?,
+                height: row.get(5)?,
+                byte_size: row.get::<_, i64>(6)?.max(0) as u64,
+                blob_hash: row.get(7)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (effect_id, frame) = row?;
+        frames.entry(effect_id).or_default().push(frame);
+    }
+    for effect in &mut effects {
+        if let Some(list) = frames.remove(&effect.id) {
+            effect.frames = list;
+        }
+    }
+    Ok(effects)
+}
+
+fn map_fla_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FlaProject> {
+    Ok(FlaProject {
+        id: row.get(0)?,
+        path: PathBuf::from(row.get::<_, String>(1)?),
+        name: row.get(2)?,
+        character_name: row.get(3)?,
+        file_size: row.get::<_, i64>(4)?.max(0) as u64,
+        modified_at: row.get(5)?,
+        indexed_at: row.get(6)?,
+        deleted_at: row.get(7)?,
+        actions: Vec::new(),
+    })
+}
+
+fn map_fla_action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FlaAction> {
+    Ok(FlaAction {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        symbol_name: row.get(2)?,
+        action_name: row.get(3)?,
+        subtype: row.get(4)?,
+        frame_count: row.get::<_, i64>(5)?.max(0) as u32,
+    })
+}
+
+fn load_fla_projects(conn: &Connection, deleted: bool) -> Result<Vec<FlaProject>> {
+    let sql = if deleted {
+        "SELECT id, path, name, character_name, file_size, modified_at, indexed_at, deleted_at
+         FROM fla_projects WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
+    } else {
+        "SELECT id, path, name, character_name, file_size, modified_at, indexed_at, deleted_at
+         FROM fla_projects WHERE deleted_at IS NULL ORDER BY indexed_at DESC, id DESC"
+    };
+    let mut statement = conn.prepare(sql)?;
+    let mut projects = statement
+        .query_map([], map_fla_project_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    if projects.is_empty() {
+        return Ok(projects);
+    }
+    let index = projects
+        .iter()
+        .enumerate()
+        .map(|(position, project)| (project.id, position))
+        .collect::<HashMap<_, _>>();
+    let mut statement = conn.prepare(
+        "SELECT id, project_id, symbol_name, action_name, subtype, frame_count
+         FROM fla_actions ORDER BY project_id, ordinal, id",
+    )?;
+    let rows = statement.query_map([], map_fla_action_row)?;
+    for row in rows {
+        let action = row?;
+        if let Some(&position) = index.get(&action.project_id) {
+            projects[position].actions.push(action);
+        }
+    }
+    Ok(projects)
+}
+
+fn load_backgrounds(conn: &Connection, deleted: bool) -> Result<Vec<BackgroundAsset>> {
+    let sql = if deleted {
+        "SELECT id, path, name, subtype, group_name, favorite, notes, created_at, updated_at, deleted_at
+         FROM background_assets WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
+    } else {
+        "SELECT id, path, name, subtype, group_name, favorite, notes, created_at, updated_at, deleted_at
+         FROM background_assets WHERE deleted_at IS NULL ORDER BY group_name, name, id"
+    };
+    let mut statement = conn.prepare(sql)?;
+    let rows = statement.query_map([], |row| {
+        Ok(BackgroundAsset {
+            id: row.get(0)?,
+            path: PathBuf::from(row.get::<_, String>(1)?),
+            name: row.get(2)?,
+            subtype: row.get(3)?,
+            group_name: row.get(4)?,
+            favorite: row.get::<_, i64>(5)? != 0,
+            notes: row.get(6)?,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
+            deleted_at: row.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn map_expression_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExpressionItem> {
+    Ok(ExpressionItem {
+        id: row.get(0)?,
+        pack_id: row.get(1)?,
+        symbol_name: row.get(2)?,
+        display_name: row.get(3)?,
+        subtype: row.get(4)?,
+        frame_count: row.get::<_, i64>(5)?.max(0) as u32,
+        suggested: row.get::<_, i64>(6)? != 0,
+        preview_status: row.get(7)?,
+        preview_frame_count: row.get::<_, i64>(8)?.max(0) as u32,
+        preview_width: row.get::<_, i64>(9)?.max(0) as u32,
+        preview_height: row.get::<_, i64>(10)?.max(0) as u32,
+        preview_fps: row.get(11)?,
+        preview_error: row.get(12)?,
+    })
+}
+
+fn get_expression_pack_on(conn: &Connection, id: i64) -> Result<ExpressionPack> {
+    let mut pack = conn
+        .query_row(
+            "SELECT id, path, name, file_size, modified_at, indexed_at, deleted_at
+             FROM expression_packs WHERE id=?1",
+            [id],
+            |row| {
+                Ok(ExpressionPack {
+                    id: row.get(0)?,
+                    path: PathBuf::from(row.get::<_, String>(1)?),
+                    name: row.get(2)?,
+                    file_size: row.get::<_, i64>(3)?.max(0) as u64,
+                    modified_at: row.get(4)?,
+                    indexed_at: row.get(5)?,
+                    deleted_at: row.get(6)?,
+                    items: Vec::new(),
+                })
+            },
+        )
+        .optional()?
+        .ok_or(CoreError::EffectNotFound)?;
+    let mut statement = conn.prepare(
+        "SELECT id, pack_id, symbol_name, display_name, subtype, frame_count, suggested,
+                preview_status, preview_frame_count, preview_width, preview_height,
+                preview_fps, preview_error
+         FROM expression_items WHERE pack_id=?1 ORDER BY ordinal, id",
+    )?;
+    pack.items = statement
+        .query_map([id], map_expression_item_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(pack)
+}
+
+fn load_expression_packs(conn: &Connection, deleted: bool) -> Result<Vec<ExpressionPack>> {
+    let sql = if deleted {
+        "SELECT id, path, name, file_size, modified_at, indexed_at, deleted_at
+         FROM expression_packs WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
+    } else {
+        "SELECT id, path, name, file_size, modified_at, indexed_at, deleted_at
+         FROM expression_packs WHERE deleted_at IS NULL ORDER BY indexed_at DESC, id DESC"
+    };
+    let mut statement = conn.prepare(sql)?;
+    let mut packs = statement
+        .query_map([], |row| {
+            Ok(ExpressionPack {
+                id: row.get(0)?,
+                path: PathBuf::from(row.get::<_, String>(1)?),
+                name: row.get(2)?,
+                file_size: row.get::<_, i64>(3)?.max(0) as u64,
+                modified_at: row.get(4)?,
+                indexed_at: row.get(5)?,
+                deleted_at: row.get(6)?,
+                items: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    if packs.is_empty() {
+        return Ok(packs);
+    }
+    let index = packs
+        .iter()
+        .enumerate()
+        .map(|(position, pack)| (pack.id, position))
+        .collect::<HashMap<_, _>>();
+    let mut statement = conn.prepare(
+        "SELECT id, pack_id, symbol_name, display_name, subtype, frame_count, suggested,
+                preview_status, preview_frame_count, preview_width, preview_height,
+                preview_fps, preview_error
+         FROM expression_items ORDER BY pack_id, ordinal, id",
+    )?;
+    let rows = statement.query_map([], map_expression_item_row)?;
+    for row in rows {
+        let item = row?;
+        if let Some(&position) = index.get(&item.pack_id) {
+            packs[position].items.push(item);
+        }
+    }
+    Ok(packs)
+}
+
+fn map_character_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterTemplate> {
+    let keyframes_json: String = row.get(7)?;
+    Ok(CharacterTemplate {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        name: row.get(2)?,
+        source_path: PathBuf::from(row.get::<_, String>(3)?),
+        action_symbol: row.get(4)?,
+        placeholder_symbol: row.get(5)?,
+        frame_count: row.get::<_, i64>(6)?.max(0) as u32,
+        keyframes: serde_json::from_str(&keyframes_json).unwrap_or_default(),
+        created_at: row.get(8)?,
+        placeholder_width: row.get::<_, f64>(9)? as f32,
+        placeholder_height: row.get::<_, f64>(10)? as f32,
+        placeholder_center_x: row.get::<_, f64>(11)? as f32,
+        placeholder_center_y: row.get::<_, f64>(12)? as f32,
+        auto_orient_expressions: row.get::<_, i64>(13)? != 0,
+        mirror_expression: row.get::<_, i64>(14)? != 0,
+    })
+}
+
+fn load_character_templates(conn: &Connection) -> Result<Vec<CharacterTemplate>> {
+    let mut statement = conn.prepare(
+        "SELECT template.id, template.project_id, template.name, template.source_path,
+                template.action_symbol, template.placeholder_symbol, template.frame_count,
+                template.keyframes_json, template.created_at, template.placeholder_width,
+                template.placeholder_height, template.placeholder_center_x,
+                template.placeholder_center_y, template.auto_orient_expressions,
+                template.mirror_expression
+         FROM character_templates template
+         JOIN fla_projects project ON project.id=template.project_id
+         WHERE project.deleted_at IS NULL ORDER BY template.id DESC",
+    )?;
+    let templates = statement
+        .query_map([], map_character_template_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(templates)
+}
+
+fn map_character_variant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterVariant> {
+    Ok(CharacterVariant {
+        id: row.get(0)?,
+        template_id: row.get(1)?,
+        expression_item_id: row.get(2)?,
+        name: row.get(3)?,
+        character_name: row.get(4)?,
+        action_name: row.get(5)?,
+        expression_name: row.get(6)?,
+        expression_symbol: row.get(7)?,
+        symbol_name: row.get(8)?,
+        output_path: PathBuf::from(row.get::<_, String>(9)?),
+        frame_count: row.get::<_, i64>(10)?.max(0) as u32,
+        subtype: row.get(11)?,
+        preview_status: row.get(12)?,
+        preview_frame_count: row.get::<_, i64>(13)?.max(0) as u32,
+        preview_width: row.get::<_, i64>(14)?.max(0) as u32,
+        preview_height: row.get::<_, i64>(15)?.max(0) as u32,
+        preview_fps: row.get(16)?,
+        preview_error: row.get(17)?,
+        mirror_expression: row.get::<_, i64>(21)? != 0,
+        output_modified_at: row.get(22)?,
+        output_size: row.get::<_, i64>(23)?.max(0) as u64,
+        created_at: row.get(18)?,
+        updated_at: row.get(19)?,
+        deleted_at: row.get(20)?,
+    })
+}
+
+fn load_character_variants(conn: &Connection, deleted: bool) -> Result<Vec<CharacterVariant>> {
+    let sql = if deleted {
+        "SELECT id, template_id, expression_item_id, name, character_name, action_name,
+                expression_name, expression_symbol, symbol_name, output_path, frame_count,
+                subtype, preview_status, preview_frame_count, preview_width, preview_height,
+                preview_fps, preview_error, created_at, updated_at, deleted_at,
+                mirror_expression, output_modified_at, output_size
+         FROM character_variants WHERE deleted_at IS NOT NULL
+         ORDER BY deleted_at DESC, id DESC"
+    } else {
+        "SELECT id, template_id, expression_item_id, name, character_name, action_name,
+                expression_name, expression_symbol, symbol_name, output_path, frame_count,
+                subtype, preview_status, preview_frame_count, preview_width, preview_height,
+                preview_fps, preview_error, created_at, updated_at, deleted_at,
+                mirror_expression, output_modified_at, output_size
+         FROM character_variants WHERE deleted_at IS NULL
+         ORDER BY updated_at DESC, id DESC"
+    };
+    let mut statement = conn.prepare(sql)?;
+    let variants = statement
+        .query_map([], map_character_variant_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(variants)
+}
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
+}
+
+fn directory_size(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            total += directory_size(&entry.path());
+        } else if kind.is_file() {
+            total += entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        }
+    }
+    total
+}
+
 fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut hasher = Sha256::new();
@@ -2817,6 +3304,89 @@ fn hash_file(path: &Path) -> Result<(String, u64)> {
         total += read as u64;
     }
     Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Compares the first transparent preview frame with the master's rendered placeholder.
+/// Only a clear directional win is accepted; ambiguous artwork stays forward for manual choice.
+fn auto_mirror_expression(sfx_dir: &Path, template_id: i64, item_id: i64) -> Option<bool> {
+    let reference = collect_preview_files(
+        &sfx_dir
+            .join("cache")
+            .join("template-probes")
+            .join(template_id.to_string()),
+    )
+    .ok()?
+    .into_iter()
+    .next()?;
+    let candidate = collect_preview_files(
+        &sfx_dir
+            .join("cache")
+            .join("expression-previews")
+            .join(item_id.to_string()),
+    )
+    .ok()?
+    .into_iter()
+    .next()?;
+    let reference = preview_direction_signature(&reference).ok()?;
+    let candidate = preview_direction_signature(&candidate).ok()?;
+    let count = reference.len() as f32;
+    let original = candidate
+        .iter()
+        .zip(&reference)
+        .map(|(left, right)| left * right)
+        .sum::<f32>()
+        / count;
+    let flipped = candidate
+        .chunks_exact(64)
+        .flat_map(|row| row.iter().rev())
+        .zip(&reference)
+        .map(|(left, right)| left * right)
+        .sum::<f32>()
+        / count;
+    let gain = flipped - original;
+    if gain >= 0.04 && (original < 0.12 || gain >= 0.15) {
+        Some(true)
+    } else if original - flipped >= 0.04 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn preview_direction_signature(path: &Path) -> Result<Vec<f32>> {
+    const SIZE: u32 = 64;
+    let image = image::open(path)
+        .map_err(|error| CoreError::Image(format!("{}：{error}", path.display())))?
+        .to_rgba8();
+    let resized =
+        image::imageops::resize(&image, SIZE, SIZE, image::imageops::FilterType::Triangle);
+    let mut values = resized
+        .pixels()
+        .map(|pixel| {
+            let alpha = pixel[3] as f32 / 255.0;
+            let luminance =
+                (0.2126 * pixel[0] as f32 + 0.7152 * pixel[1] as f32 + 0.0722 * pixel[2] as f32)
+                    / 255.0;
+            (1.0 - luminance) * alpha
+        })
+        .collect::<Vec<_>>();
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    let variance = values
+        .iter()
+        .map(|value| {
+            let difference = value - mean;
+            difference * difference
+        })
+        .sum::<f32>()
+        / values.len() as f32;
+    let deviation = variance.sqrt();
+    if deviation < 0.01 {
+        return Ok(vec![0.0; values.len()]);
+    }
+    for value in &mut values {
+        *value = (*value - mean) / deviation;
+    }
+    Ok(values)
 }
 
 fn validate_hash(hash: &str) -> Result<()> {
@@ -3079,6 +3649,102 @@ mod tests {
                 .blob_path(&first.frames[0].blob_hash)
                 .map(|path| !path.exists())
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn snapshot_matches_individual_lists_and_batch_purge_cleans_blobs() {
+        let temp = TestDirectory::new("snapshot");
+        let first_source = temp.0.join("first");
+        let second_source = temp.0.join("second");
+        fs::create_dir_all(&first_source).unwrap();
+        fs::create_dir_all(&second_source).unwrap();
+        write_frame(&first_source.join("fire_0001.png"), [10, 20, 30, 255]);
+        write_frame(&first_source.join("fire_0002.png"), [40, 50, 60, 255]);
+        write_frame(&second_source.join("ice_0001.png"), [1, 2, 3, 255]);
+        let library = Library::open(temp.0.join("library")).unwrap();
+        let first = library
+            .import_effect(ImportRequest {
+                group: imported_group(&first_source),
+                name: "一".into(),
+                fps: 24.0,
+                tags: vec!["标签".into()],
+                notes: String::new(),
+                confirm_gaps: false,
+            })
+            .unwrap();
+        let second = library
+            .import_effect(ImportRequest {
+                group: crate::group_files(&[second_source.join("ice_0001.png")]).remove(0),
+                name: "二".into(),
+                fps: 24.0,
+                tags: vec![],
+                notes: String::new(),
+                confirm_gaps: false,
+            })
+            .unwrap();
+        library.move_to_trash(second.id).unwrap();
+
+        let snapshot = library.snapshot().unwrap();
+        assert_eq!(snapshot.effects, library.list_active().unwrap());
+        assert_eq!(snapshot.trash, library.list_trash().unwrap());
+        assert_eq!(snapshot.effects[0].frames.len(), 2);
+        assert_eq!(snapshot.trash[0].id, second.id);
+
+        // Reopening through the current-schema fast path keeps the same catalog.
+        let reopened = Library::open(library.root()).unwrap();
+        assert_eq!(reopened.snapshot().unwrap().effects, snapshot.effects);
+
+        let first_blob = library.blob_path(&first.frames[0].blob_hash).unwrap();
+        let second_blob = library.blob_path(&second.frames[0].blob_hash).unwrap();
+        assert_eq!(library.purge_effects(&[first.id, second.id]).unwrap(), 2);
+        assert!(!first_blob.exists());
+        assert!(!second_blob.exists());
+        assert!(library.snapshot().unwrap().effects.is_empty());
+        assert!(library.snapshot().unwrap().trash.is_empty());
+        assert_eq!(library.purge_effects(&[first.id]).unwrap(), 0);
+    }
+
+    #[test]
+    fn reports_storage_usage_and_clears_rebuildable_thumbnail_cache() {
+        let temp = TestDirectory::new("storage");
+        let source = temp.0.join("source");
+        fs::create_dir_all(&source).unwrap();
+        write_frame(&source.join("fire_0001.png"), [9, 8, 7, 255]);
+        write_frame(&source.join("fire_0002.png"), [6, 5, 4, 255]);
+        let library = Library::open(temp.0.join("library")).unwrap();
+        let effect = library
+            .import_effect(ImportRequest {
+                group: imported_group(&source),
+                name: "火苗".into(),
+                fps: 24.0,
+                tags: vec![],
+                notes: String::new(),
+                confirm_gaps: false,
+            })
+            .unwrap();
+        let thumbnail = library.thumbnail_data_url(effect.id, 64).unwrap();
+        assert!(thumbnail.starts_with("data:image/png;base64,"));
+        let usage = library.storage_usage().unwrap();
+        assert!(usage.blob_bytes > 0);
+        assert!(usage.cache_bytes > 0);
+        assert!(usage.database_bytes > 0);
+        assert_eq!(
+            usage.total_bytes(),
+            usage.blob_bytes + usage.variant_bytes + usage.cache_bytes + usage.database_bytes
+        );
+
+        let freed = library.clear_thumbnail_cache().unwrap();
+        assert!(freed > 0);
+        let after = library.storage_usage().unwrap();
+        assert_eq!(after.cache_bytes, 0);
+        assert_eq!(after.blob_bytes, usage.blob_bytes);
+        // Thumbnails can be regenerated after clearing the cache.
+        assert!(
+            library
+                .thumbnail_data_url(effect.id, 64)
+                .unwrap()
+                .starts_with("data:image/png;base64,")
         );
     }
 
@@ -3587,5 +4253,40 @@ mod tests {
             library.list_character_variants().unwrap()[0].preview_status,
             "queued"
         );
+    }
+
+    #[test]
+    fn auto_orientation_tests_the_horizontal_flip_before_accepting_it() {
+        let temp = TestDirectory::new("orientation");
+        let sfx = temp.0.join(".sfx");
+        let reference_dir = sfx.join("cache/template-probes/7");
+        let candidate_dir = sfx.join("cache/expression-previews/8");
+        fs::create_dir_all(&reference_dir).unwrap();
+        fs::create_dir_all(&candidate_dir).unwrap();
+
+        let mut reference = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+        for y in 8..56 {
+            for x in 5..23 {
+                reference.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+            for x in 49..55 {
+                reference.put_pixel(x, y, Rgba([15, 15, 15, 255]));
+            }
+        }
+        let reference_path = reference_dir.join("frame_0001.png");
+        reference
+            .save_with_format(&reference_path, ImageFormat::Png)
+            .unwrap();
+
+        let candidate_path = candidate_dir.join("frame_0001.png");
+        reference
+            .save_with_format(&candidate_path, ImageFormat::Png)
+            .unwrap();
+        assert_eq!(auto_mirror_expression(&sfx, 7, 8), Some(false));
+
+        image::imageops::flip_horizontal(&reference)
+            .save_with_format(&candidate_path, ImageFormat::Png)
+            .unwrap();
+        assert_eq!(auto_mirror_expression(&sfx, 7, 8), Some(true));
     }
 }

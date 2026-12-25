@@ -20,6 +20,7 @@
     agentBusy: false,
     agentTimer: null,
     loading: false,
+    renderedKey: "",
     toastTimer: null,
   };
 
@@ -147,7 +148,9 @@
       state.effects = response.effects || [];
       state.variants = response.variants || [];
       state.variantThumbnails = response.variant_thumbnails || {};
-      renderEffects();
+      // The panel re-reads the library every 4 seconds. Rebuild cards only when the payload
+      // actually changed so images, focus and hover state stay stable between polls.
+      if (renderKey() !== state.renderedKey) renderEffects();
     } catch (error) {
       showToast(error.message, true);
     } finally {
@@ -203,7 +206,19 @@
     }
   }
 
+  function renderKey() {
+    return JSON.stringify([
+      state.query,
+      state.filter,
+      state.roleFilter,
+      state.effects,
+      state.variants,
+      state.variantThumbnails,
+    ]);
+  }
+
   function renderEffects() {
+    state.renderedKey = renderKey();
     syncRoleFilters();
     const query = state.query.toLocaleLowerCase();
     const effects = state.effects.filter((effect) =>

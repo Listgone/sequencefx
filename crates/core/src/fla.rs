@@ -385,6 +385,7 @@ pub fn action_symbol_references(path: &Path, action_symbol: &str) -> Result<Vec<
     let document =
         roxmltree::Document::parse(&xml).map_err(|error| CoreError::Fla(error.to_string()))?;
     let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for instance in document
         .descendants()
         .filter(|node| node.tag_name().name() == "DOMSymbolInstance")
@@ -392,7 +393,7 @@ pub fn action_symbol_references(path: &Path, action_symbol: &str) -> Result<Vec<
         let Some(name) = instance.attribute("libraryItemName") else {
             continue;
         };
-        if name != action_symbol && !names.iter().any(|existing| existing == name) {
+        if name != action_symbol && seen.insert(name) {
             names.push(name.to_string());
         }
     }

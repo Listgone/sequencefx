@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Executable = (Join-Path (Split-Path -Parent $PSScriptRoot) "dist\SequenceFX\SequenceFX.exe")
 )
 

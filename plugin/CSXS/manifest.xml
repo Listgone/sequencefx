@@ -5,6 +5,7 @@
     ExtensionBundleName="SequenceFX">
   <ExtensionList>
     <Extension Id="com.sequencefx.animate.panel.main" Version="0.1.0"/>
+    <Extension Id="com.sequencefx.animate.panel.starter" Version="0.1.0"/>
   </ExtensionList>
   <ExecutionEnvironment>
     <HostList>
@@ -44,6 +45,30 @@
             </MinSize>
           </Geometry>
           <Icons/>
+        </UI>
+      </DispatchInfo>
+    </Extension>
+    <Extension Id="com.sequencefx.animate.panel.starter">
+      <DispatchInfo>
+        <Resources>
+          <MainPath>./starter.html</MainPath>
+        </Resources>
+        <Lifecycle>
+          <AutoVisible>false</AutoVisible>
+          <StartOn>
+            <Event>applicationActivate</Event>
+            <Event>com.adobe.csxs.events.ApplicationActivate</Event>
+            <Event>com.adobe.csxs.events.ApplicationInitialized</Event>
+          </StartOn>
+        </Lifecycle>
+        <UI>
+          <Type>Custom</Type>
+          <Geometry>
+            <Size>
+              <Width>1</Width>
+              <Height>1</Height>
+            </Size>
+          </Geometry>
         </UI>
       </DispatchInfo>
     </Extension>

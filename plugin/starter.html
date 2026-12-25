@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>SequenceFX Starter</title>
+</head>
+<body>
+<script>
+(function () {
+  "use strict";
+  // Animate opens this tiny hidden extension on launch/activation; ask CEP to show the real
+  // SequenceFX panel so queued composition tasks can start without manual menu clicks.
+  var attempts = 0;
+  function openPanel() {
+    attempts += 1;
+    try {
+      if (window.__adobe_cep__ && typeof window.__adobe_cep__.requestOpenExtension === "function") {
+        window.__adobe_cep__.requestOpenExtension("com.sequencefx.animate.panel.main", "");
+      }
+    } catch (_) {}
+    if (attempts < 5) window.setTimeout(openPanel, 800);
+  }
+  openPanel();
+})();
+</script>
+</body>
+</html>

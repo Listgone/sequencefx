@@ -205,6 +205,8 @@ pub struct CharacterTemplate {
     pub placeholder_height: f32,
     pub placeholder_center_x: f32,
     pub placeholder_center_y: f32,
+    /// Compare the expression preview with the master placeholder and mirror clear mismatches.
+    pub auto_orient_expressions: bool,
     /// Horizontally mirror imported expression art before composing it into this master.
     pub mirror_expression: bool,
     pub created_at: i64,

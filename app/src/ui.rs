@@ -1,9 +1,9 @@
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, Painter, Pos2, Rect, Shadow, Stroke, StrokeKind,
-    TextureHandle, Vec2,
+    self, Color32, Frame, Margin, Painter, Pos2, Rect, Shadow, Stroke, StrokeKind, TextureHandle,
+    Vec2,
 };
 
-use crate::theme::Palette;
+use crate::theme::{Palette, ThemeKind};
 
 #[derive(Clone, Copy)]
 pub enum GlassKind {
@@ -24,7 +24,13 @@ pub fn glass_frame(palette: Palette, radius: u8, margin: Margin, kind: GlassKind
             spread: 0,
             color: palette.shadow,
         },
-        GlassKind::Card | GlassKind::Control => Shadow::NONE,
+        GlassKind::Card => Shadow {
+            offset: [0, 3],
+            blur: 12,
+            spread: 0,
+            color: palette.shadow.gamma_multiply(0.42),
+        },
+        GlassKind::Control => Shadow::NONE,
     };
     Frame::new()
         .fill(fill)
@@ -34,33 +40,31 @@ pub fn glass_frame(palette: Palette, radius: u8, margin: Margin, kind: GlassKind
         .shadow(shadow)
 }
 
-/// Paints the translucent card material shared by every asset card.
+/// Paints the opaque card surface shared by every asset card.
+///
+/// `hovered` is an animated 0..=1 value so the lift and highlight ease in and out.
 pub fn paint_glass_card(
     painter: &Painter,
     rect: Rect,
     radius: f32,
     palette: Palette,
-    hovered: bool,
+    hovered: f32,
     focused: bool,
 ) {
+    let hovered = hovered.clamp(0.0, 1.0);
     let mut shadow = egui::epaint::RectShape::filled(
-        rect.translate(Vec2::new(0.0, if hovered { 6.0 } else { 4.0 })),
+        rect.translate(Vec2::new(0.0, 3.0 + 2.0 * hovered)),
         radius,
-        palette.shadow,
+        palette.shadow.gamma_multiply(0.72),
     );
-    shadow.blur_width = if hovered { 18.0 } else { 13.0 };
+    shadow.blur_width = 10.0 + 4.0 * hovered;
     painter.add(shadow);
 
     painter.rect_filled(
         rect,
         radius,
-        if hovered {
-            palette.hover
-        } else {
-            palette.panel
-        },
+        palette.panel.lerp_to_gamma(palette.hover, hovered),
     );
-    paint_glass_glint(painter, rect, radius, palette, hovered);
     painter.rect_stroke(
         rect.shrink(0.5),
         (radius - 0.5).max(0.0),
@@ -86,71 +90,19 @@ pub fn paint_glass_panel(
     shadow_blur: f32,
 ) {
     let mut shadow = egui::epaint::RectShape::filled(
-        rect.translate(Vec2::new(0.0, 8.0)),
+        rect.translate(Vec2::new(0.0, 6.0)),
         radius,
-        palette.shadow,
+        palette.shadow.gamma_multiply(0.72),
     );
     shadow.blur_width = shadow_blur;
     painter.add(shadow);
     painter.rect_filled(rect, radius, fill);
-    paint_glass_glint(painter, rect, radius, palette, true);
     painter.rect_stroke(
         rect.shrink(0.5),
         (radius - 0.5).max(0.0),
         Stroke::new(1.0_f32, palette.glass_border),
         StrokeKind::Inside,
     );
-}
-
-pub fn paint_glass_glint(
-    painter: &Painter,
-    rect: Rect,
-    radius: f32,
-    palette: Palette,
-    strong: bool,
-) {
-    let inset = radius.clamp(4.0, rect.width().min(rect.height()) * 0.5);
-    let left = rect.left() + inset;
-    let right = rect.right() - inset;
-    if right > left {
-        painter.line_segment(
-            [
-                egui::pos2(left, rect.top() + 1.2),
-                egui::pos2(right, rect.top() + 1.2),
-            ],
-            Stroke::new(
-                1.0_f32,
-                palette
-                    .glass_highlight
-                    .gamma_multiply(if strong { 0.9 } else { 0.62 }),
-            ),
-        );
-        painter.line_segment(
-            [
-                egui::pos2(left, rect.bottom() - 1.2),
-                egui::pos2(right, rect.bottom() - 1.2),
-            ],
-            Stroke::new(1.0_f32, palette.glass_reflection),
-        );
-    }
-}
-
-/// A softly recessed stage used inside asset cards for transparent previews.
-pub fn paint_preview_well(painter: &Painter, rect: Rect, radius: f32, palette: Palette) {
-    painter.rect_filled(rect, radius, palette.canvas_glass.gamma_multiply(0.72));
-    painter.rect_stroke(
-        rect.shrink(0.5),
-        (radius - 0.5).max(0.0),
-        Stroke::new(1.0_f32, palette.glass_reflection),
-        StrokeKind::Inside,
-    );
-    let mut shade = egui::epaint::RectShape::filled(
-        rect.shrink(1.0),
-        CornerRadius::same((radius - 1.0).max(0.0) as u8),
-        palette.shadow.gamma_multiply(0.18),
-    );
-    shade.blur_width = 8.0;
-    painter.add(shade);
 }
 
 #[derive(Clone, Copy)]
@@ -188,38 +140,25 @@ pub fn character_tone(name: &str, palette: Palette) -> CharacterTone {
         LIGHT[hash as usize % LIGHT.len()]
     };
     let base = Color32::from_rgb(r, g, b);
-    let ground = if palette.dark {
-        Color32::from_rgb(24, 30, 44)
-    } else {
-        Color32::from_rgb(247, 249, 253)
+    let ground = match palette.theme {
+        ThemeKind::CoolSilver => Color32::from_rgb(24, 30, 44),
+        ThemeKind::PearlLight => Color32::from_rgb(247, 249, 253),
     };
     let surface_rgb = mix_rgb(ground, base, if palette.dark { 0.18 } else { 0.10 });
-    let surface_alpha = if palette.dark { 242 } else { 246 };
-    let surface = Color32::from_rgba_unmultiplied(
-        surface_rgb.r(),
-        surface_rgb.g(),
-        surface_rgb.b(),
-        surface_alpha,
-    );
+    let surface = surface_rgb;
     let hover_rgb = mix_rgb(
         surface_rgb,
         Color32::from_rgb(255, 255, 255),
         if palette.dark { 0.08 } else { 0.42 },
     );
-    let surface_hover =
-        Color32::from_rgba_unmultiplied(hover_rgb.r(), hover_rgb.g(), hover_rgb.b(), surface_alpha);
+    let surface_hover = hover_rgb;
     let preview_rgb = mix_rgb(surface_rgb, base, if palette.dark { 0.08 } else { 0.03 });
     CharacterTone {
         base,
-        glow: Color32::from_rgba_unmultiplied(r, g, b, if palette.dark { 72 } else { 36 }),
+        glow: Color32::from_rgba_unmultiplied(r, g, b, if palette.dark { 48 } else { 26 }),
         surface,
         surface_hover,
-        preview: Color32::from_rgba_unmultiplied(
-            preview_rgb.r(),
-            preview_rgb.g(),
-            preview_rgb.b(),
-            255,
-        ),
+        preview: preview_rgb,
     }
 }
 
@@ -229,27 +168,23 @@ pub fn paint_character_surface(
     radius: f32,
     palette: Palette,
     tone: CharacterTone,
-    hovered: bool,
+    hovered: f32,
     focused: bool,
 ) {
+    let hovered = hovered.clamp(0.0, 1.0);
     let mut shadow = egui::epaint::RectShape::filled(
-        rect.translate(Vec2::new(0.0, if hovered { 9.0 } else { 6.0 })),
+        rect.translate(Vec2::new(0.0, 5.0 + 3.0 * hovered)),
         radius,
-        palette.shadow,
+        palette.shadow.gamma_multiply(0.78),
     );
-    shadow.blur_width = if hovered { 28.0 } else { 22.0 };
+    shadow.blur_width = 18.0 + 5.0 * hovered;
     painter.add(shadow);
     painter.rect_filled(
         rect,
         radius,
-        if hovered {
-            tone.surface_hover
-        } else {
-            tone.surface
-        },
+        tone.surface.lerp_to_gamma(tone.surface_hover, hovered),
     );
-    paint_glass_glint(painter, rect, radius, palette, hovered);
-    let edge_alpha = if hovered { 168 } else { 112 };
+    let edge_alpha = 112.0 + 56.0 * hovered;
     painter.rect_stroke(
         rect.shrink(0.5),
         (radius - 0.5).max(0.0),
@@ -259,7 +194,7 @@ pub fn paint_character_surface(
                 tone.base.r(),
                 tone.base.g(),
                 tone.base.b(),
-                edge_alpha,
+                edge_alpha.round() as u8,
             ),
         ),
         StrokeKind::Inside,
@@ -268,29 +203,45 @@ pub fn paint_character_surface(
         painter.rect_stroke(
             rect.shrink(1.5),
             (radius - 1.5).max(0.0),
-            Stroke::new(2.0_f32, palette.accent),
+            Stroke::new(1.25_f32, palette.accent.gamma_multiply(0.76)),
             StrokeKind::Inside,
         );
     }
 }
 
 pub fn paint_soft_glow(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
-    const SEGMENTS: usize = 40;
+    const SEGMENTS: usize = 48;
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(center, color);
+    let mid = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * 0.34).round() as u8,
+    );
     let edge = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
-    for index in 0..=SEGMENTS {
-        let angle = std::f32::consts::TAU * index as f32 / SEGMENTS as f32;
-        mesh.colored_vertex(
-            Pos2::new(
-                center.x + radius * angle.cos(),
-                center.y + radius * angle.sin(),
-            ),
-            edge,
-        );
+    for (ring_radius, ring_color) in [(radius * 0.48, mid), (radius, edge)] {
+        for index in 0..=SEGMENTS {
+            let angle = std::f32::consts::TAU * index as f32 / SEGMENTS as f32;
+            mesh.colored_vertex(
+                Pos2::new(
+                    center.x + ring_radius * angle.cos(),
+                    center.y + ring_radius * angle.sin(),
+                ),
+                ring_color,
+            );
+        }
     }
-    for index in 0..SEGMENTS {
-        mesh.add_triangle(0, index as u32 + 1, index as u32 + 2);
+    let inner_ring = 1u32;
+    let outer_ring = 1 + SEGMENTS as u32 + 1;
+    for index in 0..SEGMENTS as u32 {
+        mesh.add_triangle(0, inner_ring + index, inner_ring + index + 1);
+        let a = inner_ring + index;
+        let b = a + 1;
+        let c = outer_ring + index;
+        let d = c + 1;
+        mesh.add_triangle(a, c, b);
+        mesh.add_triangle(b, c, d);
     }
     painter.add(egui::Shape::mesh(mesh));
 }

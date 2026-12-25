@@ -102,11 +102,24 @@ pub struct PreviewSession {
     pub stage_background: StageBackground,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StageBackground {
     Checker,
     Dark,
     Light,
+}
+
+impl StageBackground {
+    pub const ALL: [Self; 3] = [Self::Checker, Self::Dark, Self::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checker => "棋盘格",
+            Self::Dark => "深色背景",
+            Self::Light => "浅色背景",
+        }
+    }
 }
 
 impl PreviewSession {
@@ -124,7 +137,7 @@ impl PreviewSession {
             looping: true,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
-            stage_background: StageBackground::Checker,
+            stage_background: StageBackground::Dark,
         }
     }
 

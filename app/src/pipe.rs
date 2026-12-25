@@ -1,11 +1,83 @@
 //! Local-only bridge used by the Animate CEP panel.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use sequencefx_core::{BridgeRequest, BridgeResponse, EffectSummary, Library};
+use sequencefx_core::{
+    BridgeRequest, BridgeResponse, CharacterVariant, Effect, EffectSummary, Library,
+};
+
+static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since the Unix epoch of the last request received from the Animate panel,
+/// or 0 when the panel has not contacted this process yet.
+pub fn last_activity_ms() -> u64 {
+    LAST_ACTIVITY_MS.load(Ordering::Relaxed)
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// The panel re-lists the library every few seconds; thumbnails are content-addressed and
+/// rarely change, so keep their base64 payloads in process memory.
+struct ThumbnailCaches {
+    effects: HashMap<(String, u32), String>,
+    variants: HashMap<(i64, i64, i64), String>,
+}
+
+const THUMBNAIL_CACHE_LIMIT: usize = 256;
+
+fn thumbnail_caches() -> &'static Mutex<ThumbnailCaches> {
+    static CACHES: OnceLock<Mutex<ThumbnailCaches>> = OnceLock::new();
+    CACHES.get_or_init(|| {
+        Mutex::new(ThumbnailCaches {
+            effects: HashMap::new(),
+            variants: HashMap::new(),
+        })
+    })
+}
+
+fn effect_thumbnail(library: &Library, effect: &Effect) -> Option<String> {
+    let key = (effect.content_hash.clone(), 256u32);
+    if let Ok(cache) = thumbnail_caches().lock() {
+        if let Some(value) = cache.effects.get(&key) {
+            return Some(value.clone());
+        }
+    }
+    let value = library.effect_thumbnail_data_url(effect, 256).ok()?;
+    if let Ok(mut cache) = thumbnail_caches().lock() {
+        if cache.effects.len() >= THUMBNAIL_CACHE_LIMIT {
+            cache.effects.clear();
+        }
+        cache.effects.insert(key, value.clone());
+    }
+    Some(value)
+}
+
+fn variant_thumbnail(library: &Library, variant: &CharacterVariant) -> Option<String> {
+    let key = (variant.id, variant.updated_at, variant.output_modified_at);
+    if let Ok(cache) = thumbnail_caches().lock() {
+        if let Some(value) = cache.variants.get(&key) {
+            return Some(value.clone());
+        }
+    }
+    let value = library.variant_thumbnail_data_url(variant.id).ok()?;
+    if let Ok(mut cache) = thumbnail_caches().lock() {
+        if cache.variants.len() >= THUMBNAIL_CACHE_LIMIT {
+            cache.variants.clear();
+        }
+        cache.variants.insert(key, value.clone());
+    }
+    Some(value)
+}
 
 #[cfg(windows)]
 pub fn start_bridge(library_root: Arc<RwLock<Option<PathBuf>>>) {
@@ -142,6 +214,7 @@ fn handle_request(
         response.error = Some("接口版本不匹配，请同时更新桌面程序与 Animate 面板。".into());
         return response;
     }
+    LAST_ACTIVITY_MS.store(now_epoch_ms(), Ordering::Relaxed);
     if request.method == "ping" {
         response.ok = true;
         return response;
@@ -177,7 +250,7 @@ fn handle_request(
                         })
                         .map(|effect| {
                             let mut summary = EffectSummary::from(effect);
-                            summary.thumbnail = library.thumbnail_data_url(effect.id, 256).ok();
+                            summary.thumbnail = effect_thumbnail(&library, effect);
                             summary
                         })
                         .collect(),
@@ -204,9 +277,7 @@ fn handle_request(
                     variants
                         .iter()
                         .filter_map(|variant| {
-                            library
-                                .variant_thumbnail_data_url(variant.id)
-                                .ok()
+                            variant_thumbnail(&library, variant)
                                 .map(|thumbnail| (variant.id, thumbnail))
                         })
                         .collect(),
