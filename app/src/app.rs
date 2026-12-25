@@ -26,8 +26,8 @@ use crate::theme::{
 };
 use crate::ui::{
     CharacterTone, GlassKind, character_tone, glass_frame, paint_character_surface,
-    paint_glass_card, paint_glass_panel, paint_quad_fill, paint_quad_outline, paint_quad_texture,
-    paint_soft_glow,
+    paint_elliptical_disc, paint_glass_card, paint_glass_panel, paint_quad_fill,
+    paint_quad_outline, paint_quad_texture, paint_soft_ellipse_glow, paint_soft_glow,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,6 +213,8 @@ pub struct SequenceFxApp {
     selected_character: Option<String>,
     expanded_character: Option<String>,
     reveal_character_actions: bool,
+    character_gallery_position: f32,
+    character_gallery_dragging: bool,
     variant_selection: HashSet<i64>,
     variant_select_anchor: Option<i64>,
     variant_selection_mode: bool,
@@ -286,6 +288,8 @@ impl SequenceFxApp {
             selected_character: None,
             expanded_character: None,
             reveal_character_actions: false,
+            character_gallery_position: 0.0,
+            character_gallery_dragging: false,
             variant_selection: HashSet::new(),
             variant_select_anchor: None,
             variant_selection_mode: false,
@@ -358,6 +362,8 @@ impl SequenceFxApp {
         self.selected_character = None;
         self.expanded_character = None;
         self.reveal_character_actions = false;
+        self.character_gallery_position = 0.0;
+        self.character_gallery_dragging = false;
         self.variant_selection.clear();
         self.variant_select_anchor = None;
         self.variant_selection_mode = false;
@@ -1967,11 +1973,11 @@ impl SequenceFxApp {
         {
             self.expanded_character = None;
         }
-        let selected_name = self
+        let mut selected_name = self
             .selected_character
             .clone()
             .unwrap_or_else(|| groups[0].name.clone());
-        let selected_index = groups
+        let mut selected_index = groups
             .iter()
             .position(|group| group.name == selected_name)
             .unwrap_or(0);
@@ -1982,7 +1988,7 @@ impl SequenceFxApp {
                     .color(palette.text),
             );
             ui.label(
-                RichText::new("点选角色卡片查看动作 · 展开后拖动或滚动浏览")
+                RichText::new("左右拖动卡片或底座旋转角色 · 点击角色展开动作带")
                     .color(palette.muted)
                     .size(12.0),
             );
@@ -2005,9 +2011,89 @@ impl SequenceFxApp {
         let (stage_rect, _) =
             ui.allocate_exact_size(Vec2::new(width, stage_height), Sense::hover());
         let painter = ui.painter_at(stage_rect);
-        let selected_tone = character_tone(&selected_name, palette);
         let base_width = (width * 0.23).clamp(222.0, 268.0);
         let base_height = (base_width * 1.24).clamp(272.0, 332.0);
+        let stage_center = egui::pos2(
+            stage_rect.center().x,
+            stage_rect.top() + stage_height * 0.47,
+        );
+        if groups.len() <= 1 {
+            self.character_gallery_position = 0.0;
+            self.character_gallery_dragging = false;
+        } else {
+            let (pointer_pos, primary_pressed, primary_down, pointer_delta) = ctx.input(|input| {
+                (
+                    input.pointer.interact_pos(),
+                    input.pointer.primary_pressed(),
+                    input.pointer.primary_down(),
+                    input.pointer.delta(),
+                )
+            });
+            let arrow_y = stage_rect.top() + stage_height * 0.49;
+            let near_arrow = pointer_pos.is_some_and(|position| {
+                (position.y - arrow_y).abs() < 34.0
+                    && (position.x - stage_rect.left() < 54.0
+                        || stage_rect.right() - position.x < 54.0)
+            });
+            if primary_pressed
+                && pointer_pos.is_some_and(|position| stage_rect.contains(position))
+                && !near_arrow
+            {
+                self.character_gallery_dragging = true;
+            }
+            if self.character_gallery_dragging {
+                if primary_down && pointer_delta.x.abs() > 0.001 {
+                    let drag_step = (base_width * 1.18).max(190.0);
+                    self.character_gallery_position -= pointer_delta.x / drag_step;
+                    let count = groups.len() as i64;
+                    let nearest = self
+                        .character_gallery_position
+                        .round()
+                        .rem_euclid(count as f32) as usize;
+                    if nearest != selected_index {
+                        selected_index = nearest;
+                        selected_name = groups[selected_index].name.clone();
+                        self.selected_character = Some(selected_name.clone());
+                        if self.expanded_character.is_some() {
+                            self.expanded_character = Some(selected_name.clone());
+                        }
+                    }
+                    ctx.request_repaint();
+                } else if !primary_down {
+                    self.character_gallery_dragging = false;
+                    ctx.request_repaint();
+                }
+            } else {
+                let count = groups.len() as f32;
+                let base_target = selected_index as f32;
+                let target = base_target
+                    + ((self.character_gallery_position - base_target) / count).round() * count;
+                let difference = target - self.character_gallery_position;
+                if difference.abs() > 0.001 {
+                    let motion = self.motion_scale();
+                    if motion <= 0.0 {
+                        self.character_gallery_position = target;
+                    } else {
+                        let delta_time = ctx.input(|input| input.stable_dt).clamp(0.008, 0.05);
+                        self.character_gallery_position +=
+                            difference * (1.0 - (-delta_time * 12.0 / motion).exp());
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                } else {
+                    self.character_gallery_position = target;
+                }
+            }
+        }
+        let visual_position = self.character_gallery_position;
+        if self.character_gallery_dragging {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if ctx
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|position| stage_rect.contains(position))
+        {
+            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        let selected_tone = character_tone(&selected_name, palette);
         let glow_center = egui::pos2(
             stage_rect.center().x,
             stage_rect.top() + stage_height * 0.52,
@@ -2018,49 +2104,20 @@ impl SequenceFxApp {
             stage_height * 0.78,
             selected_tone.glow.gamma_multiply(0.72),
         );
-        let floor_y = stage_rect.bottom() - 20.0;
-        let floor_left = stage_rect.left() + width * 0.12;
-        let floor_right = stage_rect.right() - width * 0.12;
-        let arc = (0..=32)
-            .map(|index| {
-                let t = index as f32 / 32.0;
-                egui::pos2(
-                    floor_left + (floor_right - floor_left) * t,
-                    floor_y - (std::f32::consts::PI * t).sin() * 12.0,
-                )
-            })
-            .collect::<Vec<_>>();
-        painter.add(egui::Shape::line(
-            arc.clone(),
-            Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(
-                    selected_tone.base.r(),
-                    selected_tone.base.g(),
-                    selected_tone.base.b(),
-                    34,
-                ),
-            ),
-        ));
-        let reflection = arc
-            .into_iter()
-            .map(|point| point + Vec2::new(0.0, 7.0))
-            .collect::<Vec<_>>();
-        painter.add(egui::Shape::line(
-            reflection,
-            Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(
-                    selected_tone.base.r(),
-                    selected_tone.base.g(),
-                    selected_tone.base.b(),
-                    18,
-                ),
-            ),
-        ));
-        let stage_center = egui::pos2(
+        let platform_center = egui::pos2(
             stage_rect.center().x,
-            stage_rect.top() + stage_height * 0.47,
+            (stage_center.y + base_height * 0.48)
+                .min(stage_rect.bottom() - base_width * 0.105)
+                .max(stage_rect.bottom() - base_width * 0.16),
+        );
+        paint_character_platform(
+            &painter,
+            platform_center,
+            (base_width * 1.26).clamp(250.0, 340.0),
+            selected_tone,
+            palette,
+            visual_position,
+            self.character_gallery_dragging,
         );
         // Soft contact shadow grounds the focused card so it does not float against the glow.
         paint_soft_glow(
@@ -2069,16 +2126,6 @@ impl SequenceFxApp {
             base_width * 0.66,
             palette.shadow.gamma_multiply(0.34),
         );
-
-        let target_position = selected_index as f32;
-        let visual_position = ctx.animate_value_with_time(
-            ui.id().with("character-gallery-position"),
-            target_position,
-            motion_time(ctx, 0.42),
-        );
-        if (visual_position - target_position).abs() > 0.002 {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
         let spacing_factor = if groups.len() <= 2 {
             1.08
         } else if groups.len() == 3 {
@@ -2091,7 +2138,11 @@ impl SequenceFxApp {
         let mut visible = groups
             .iter()
             .enumerate()
-            .map(|(index, _)| (index, index as f32 - visual_position))
+            .map(|(index, _)| {
+                let count = groups.len() as f32;
+                let raw = index as f32 - visual_position;
+                (index, raw - (raw / count).round() * count)
+            })
             .filter(|(_, offset)| offset.abs() < 1.62)
             .collect::<Vec<_>>();
         visible.sort_by(|left, right| {
@@ -2484,7 +2535,7 @@ impl SequenceFxApp {
                         RichText::new(if selecting {
                             "单击卡片切换选中状态"
                         } else {
-                            "右键可移到回收站 · Ctrl+点击可快速多选"
+                            "右键可打开成品 FLA 或移到回收站 · Ctrl+点击可快速多选"
                         })
                         .color(palette.faint)
                         .size(11.0),
@@ -2568,6 +2619,31 @@ impl SequenceFxApp {
                             response.context_menu(|ui| {
                                 ui.label(RichText::new(&variant.name).color(palette.muted));
                                 ui.separator();
+                                if ui
+                                    .button("打开成品 FLA（手动调整）")
+                                    .on_hover_text(
+                                        "打开软件管理的成品文件；在 Animate 中修改并保存后，角色库会自动同步预览",
+                                    )
+                                    .clicked()
+                                {
+                                    match std::process::Command::new("explorer")
+                                        .arg(&variant.output_path)
+                                        .spawn()
+                                    {
+                                        Ok(_) => self.notify(
+                                            format!(
+                                                "已打开成品“{}”；修改后保存同一个 FLA 即可自动同步。",
+                                                variant.name
+                                            ),
+                                            false,
+                                        ),
+                                        Err(error) => self.notify(
+                                            format!("无法打开成品 FLA：{error}"),
+                                            true,
+                                        ),
+                                    }
+                                    ui.close_menu();
+                                }
                                 if ui.button("移到回收站").clicked() {
                                     *trash_variant = Some(variant.id);
                                     ui.close_menu();
@@ -5413,12 +5489,17 @@ impl SequenceFxApp {
                     .corner_radius(10)
                     .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {
+                        ui.set_max_width((ctx.screen_rect().width() - 64.0).max(240.0));
                         let color = if toast.error {
                             Color32::WHITE
                         } else {
                             palette.text
                         };
-                        ui.label(RichText::new(&toast.message).color(color));
+                        ui.add(
+                            egui::Label::new(RichText::new(&toast.message).color(color))
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                        )
+                        .on_hover_text(&toast.message);
                     });
             });
     }
@@ -6492,6 +6573,145 @@ fn with_opacity(color: Color32, opacity: f32) -> Color32 {
         color.b(),
         (color.a() as f32 * opacity.clamp(0.0, 1.0)).round() as u8,
     )
+}
+
+fn ellipse_points(center: egui::Pos2, radii: Vec2, segments: usize) -> Vec<egui::Pos2> {
+    (0..segments)
+        .map(|index| {
+            let angle = std::f32::consts::TAU * index as f32 / segments as f32;
+            egui::pos2(
+                center.x + radii.x * angle.cos(),
+                center.y + radii.y * angle.sin(),
+            )
+        })
+        .collect()
+}
+
+/// A shallow circular turntable shown as an ellipse beneath the focused character.
+fn paint_character_platform(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius_x: f32,
+    tone: CharacterTone,
+    palette: Palette,
+    position: f32,
+    dragging: bool,
+) {
+    let radius_y = radius_x * 0.098;
+    let radii = Vec2::new(radius_x, radius_y);
+    let interaction = if dragging { 1.0 } else { 0.82 };
+    let base = tone.base;
+
+    paint_soft_ellipse_glow(
+        painter,
+        center,
+        Vec2::new(radius_x * 1.34, radius_y * 2.45),
+        Color32::from_rgba_unmultiplied(
+            base.r(),
+            base.g(),
+            base.b(),
+            if palette.dark {
+                (72.0 * interaction) as u8
+            } else {
+                (42.0 * interaction) as u8
+            },
+        ),
+    );
+
+    // Dark lower ellipse gives the glowing disc a shallow physical edge.
+    let side = center + Vec2::new(0.0, 8.0);
+    paint_elliptical_disc(
+        painter,
+        side,
+        radii * 1.015,
+        Color32::from_rgba_unmultiplied(
+            (base.r() as f32 * 0.42) as u8,
+            (base.g() as f32 * 0.42) as u8,
+            (base.b() as f32 * 0.42) as u8,
+            if palette.dark { 224 } else { 190 },
+        ),
+        Color32::from_rgba_unmultiplied(
+            (base.r() as f32 * 0.32) as u8,
+            (base.g() as f32 * 0.32) as u8,
+            (base.b() as f32 * 0.32) as u8,
+            if palette.dark { 190 } else { 140 },
+        ),
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 36),
+    );
+
+    let center_alpha = if palette.dark { 112 } else { 70 };
+    paint_elliptical_disc(
+        painter,
+        center,
+        radii,
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), center_alpha),
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), center_alpha / 2),
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 18),
+    );
+    paint_elliptical_disc(
+        painter,
+        center,
+        radii * 0.56,
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 78),
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 34),
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 8),
+    );
+
+    painter.add(egui::Shape::closed_line(
+        ellipse_points(center, radii, 72),
+        Stroke::new(
+            1.35_f32,
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 172),
+        ),
+    ));
+    painter.add(egui::Shape::closed_line(
+        ellipse_points(center, radii * 0.78, 64),
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 74),
+        ),
+    ));
+
+    // Tick marks rotate with the gallery position so dragging reads as turning the plinth.
+    let phase = position * std::f32::consts::TAU / 8.0;
+    for index in 0..32 {
+        let angle = std::f32::consts::TAU * index as f32 / 32.0 + phase;
+        let inner = 0.72;
+        let outer = if index % 4 == 0 { 0.90 } else { 0.83 };
+        let start = egui::pos2(
+            center.x + radius_x * inner * angle.cos(),
+            center.y + radius_y * inner * angle.sin(),
+        );
+        let end = egui::pos2(
+            center.x + radius_x * outer * angle.cos(),
+            center.y + radius_y * outer * angle.sin(),
+        );
+        let alpha = if index % 4 == 0 { 148 } else { 64 };
+        painter.line_segment(
+            [start, end],
+            Stroke::new(
+                if index % 4 == 0 { 1.5_f32 } else { 1.0_f32 },
+                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha),
+            ),
+        );
+    }
+
+    let upper_arc = (0..=30)
+        .map(|index| {
+            let angle = std::f32::consts::PI + std::f32::consts::PI * index as f32 / 30.0;
+            egui::pos2(
+                center.x + radius_x * 0.94 * angle.cos(),
+                center.y + radius_y * 0.94 * angle.sin(),
+            )
+        })
+        .collect::<Vec<_>>();
+    painter.add(egui::Shape::line(
+        upper_arc,
+        Stroke::new(
+            1.1_f32,
+            with_opacity(palette.glass_border, if palette.dark { 0.9 } else { 0.62 }),
+        ),
+    ));
 }
 
 fn variant_card(

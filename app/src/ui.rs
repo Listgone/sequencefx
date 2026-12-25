@@ -246,6 +246,82 @@ pub fn paint_soft_glow(painter: &Painter, center: Pos2, radius: f32, color: Colo
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Projected circular halo used by the character turntable. The vertical radius is smaller
+/// because the platform is viewed at a shallow angle.
+pub fn paint_soft_ellipse_glow(painter: &Painter, center: Pos2, radii: Vec2, color: Color32) {
+    const SEGMENTS: usize = 56;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    let mid = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * 0.42).round() as u8,
+    );
+    let edge = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    for (factor, ring_color) in [(0.52, mid), (1.0, edge)] {
+        for index in 0..=SEGMENTS {
+            let angle = std::f32::consts::TAU * index as f32 / SEGMENTS as f32;
+            mesh.colored_vertex(
+                Pos2::new(
+                    center.x + radii.x * factor * angle.cos(),
+                    center.y + radii.y * factor * angle.sin(),
+                ),
+                ring_color,
+            );
+        }
+    }
+    let inner_ring = 1u32;
+    let outer_ring = 1 + SEGMENTS as u32 + 1;
+    for index in 0..SEGMENTS as u32 {
+        mesh.add_triangle(0, inner_ring + index, inner_ring + index + 1);
+        let a = inner_ring + index;
+        let b = a + 1;
+        let c = outer_ring + index;
+        let d = c + 1;
+        mesh.add_triangle(a, c, b);
+        mesh.add_triangle(b, c, d);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+pub fn paint_elliptical_disc(
+    painter: &Painter,
+    center: Pos2,
+    radii: Vec2,
+    center_color: Color32,
+    mid_color: Color32,
+    edge_color: Color32,
+) {
+    const SEGMENTS: usize = 64;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, center_color);
+    for (factor, color) in [(0.52, mid_color), (1.0, edge_color)] {
+        for index in 0..=SEGMENTS {
+            let angle = std::f32::consts::TAU * index as f32 / SEGMENTS as f32;
+            mesh.colored_vertex(
+                Pos2::new(
+                    center.x + radii.x * factor * angle.cos(),
+                    center.y + radii.y * factor * angle.sin(),
+                ),
+                color,
+            );
+        }
+    }
+    let inner_ring = 1u32;
+    let outer_ring = 1 + SEGMENTS as u32 + 1;
+    for index in 0..SEGMENTS as u32 {
+        mesh.add_triangle(0, inner_ring + index, inner_ring + index + 1);
+        let a = inner_ring + index;
+        let b = a + 1;
+        let c = outer_ring + index;
+        let d = c + 1;
+        mesh.add_triangle(a, c, b);
+        mesh.add_triangle(b, c, d);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 pub fn paint_quad_fill(painter: &Painter, points: [Pos2; 4], color: Color32) {
     let mut mesh = egui::Mesh::default();
     for point in points {
